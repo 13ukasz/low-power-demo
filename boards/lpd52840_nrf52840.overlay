@@ -1,0 +1,19 @@
+/*
+ * I2C1: SDA=P0.08, SCL=P1.08 (already enabled in board dts)
+ * VDD_I2C_EN (P0.05) gates the bus pull-ups - powered on in main.c
+ * via the i2c-vdd regulator before sensor_manager_init().
+ */
+
+&i2c1 {
+	bmi270: bmi270@68 {
+		compatible = "bosch,bmi270";
+		reg = <0x68>;
+		status = "okay";
+	};
+
+	bme280: bme280@76 {
+		compatible = "bosch,bme280";
+		reg = <0x76>;
+		status = "okay";
+	};
+};

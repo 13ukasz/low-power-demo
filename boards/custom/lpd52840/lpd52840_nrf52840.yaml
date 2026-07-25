@@ -1,0 +1,16 @@
+identifier: lpd52840/nrf52840
+name: LPD52840 custom nRF52840 board
+type: mcu
+arch: arm
+ram: 256
+flash: 1024
+toolchain:
+  - zephyr
+  - gnuarmemb
+supported:
+  - gpio
+  - i2c
+  - ble
+  - watchdog
+  - counter
+vendor: custom
