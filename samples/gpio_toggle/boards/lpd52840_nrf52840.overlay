@@ -1,0 +1,7 @@
+/*
+ * P0.08/P1.08 under test as plain GPIO (I2C1 disabled so it doesn't
+ * fight the pinctrl claim on these pins).
+ */
+&i2c1 {
+	status = "disabled";
+};

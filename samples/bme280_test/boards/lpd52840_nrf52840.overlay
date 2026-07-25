@@ -1,0 +1,13 @@
+/*
+ * I2C1: SDA=P0.08, SCL=P1.08 (already enabled in board dts)
+ * VDD_I2C_EN (P0.05) turned on automatically via regulator-boot-on.
+ * Chip at 0x76 confirmed via raw chip-id read to be a real BME280
+ * (id 0x60), not BME680 as the original board comment assumed.
+ */
+&i2c1 {
+	bme280: bme280@76 {
+		compatible = "bosch,bme280";
+		reg = <0x76>;
+		status = "okay";
+	};
+};

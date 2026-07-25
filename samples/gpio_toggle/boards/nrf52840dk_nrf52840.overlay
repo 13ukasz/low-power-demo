@@ -1,0 +1,7 @@
+/*
+ * Pins under test as plain GPIO output, toggled for solder/continuity checks.
+ * UART0: TX=P0.13, RX=P0.14 (disabled here, owned as raw GPIO instead)
+ */
+&uart0 {
+	status = "disabled";
+};
