@@ -6,6 +6,9 @@ target_sources(app PRIVATE
     src/main.c
     src/ble/ble_service.c
     src/sensors/sensor_manager.c
+    src/sensors/bmi270.c
+    src/sensors/bme280.c
+    src/sensors/battery_gauge.c
     src/storage/data_store.c
 )
 

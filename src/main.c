@@ -6,6 +6,7 @@
 
 #include "ble/ble_service.h"
 #include "sensors/sensor_manager.h"
+#include "sensors/battery_gauge.h"
 #include "storage/data_store.h"
 
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
@@ -69,6 +70,11 @@ int main(void)
 	rc = sensor_manager_init();
 	if (rc) {
 		LOG_ERR("Sensor manager init failed (%d)", rc);
+	}
+
+	rc = battery_gauge_init();
+	if (rc) {
+		LOG_ERR("Battery gauge init failed (%d)", rc);
 	}
 
 	rc = bt_enable(NULL);

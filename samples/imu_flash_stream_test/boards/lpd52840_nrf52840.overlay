@@ -1,0 +1,11 @@
+/*
+ * I2C1: SDA=P0.08, SCL=P1.08 (already enabled in board dts)
+ * VDD_I2C_EN (P0.05) and VDD_FLASH_EN (P0.07) are both regulator-boot-on.
+ */
+&i2c1 {
+	bmi270: bmi270@68 {
+		compatible = "bosch,bmi270";
+		reg = <0x68>;
+		status = "okay";
+	};
+};

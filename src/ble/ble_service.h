@@ -29,13 +29,15 @@
  * [3-4] env_interval  uint16_t LE  (0 = disable ENV, in seconds)
  */
 
-/* ── Status notification (6 bytes) ────────────────────────────
+/* ── Status notification (9 bytes) ────────────────────────────
  *
  * [0]   board_state   0=IDLE 1=CAPTURING 2=TRANSFERRING
  * [1-2] imu_count     uint16_t LE  samples in ring buffer
  * [3]   env_count     uint8_t      samples in NVS (max 64)
  * [4]   imu_hz        uint8_t      active IMU rate (Hz, 0 if stopped)
  * [5]   env_interval  uint8_t      active ENV interval (s, 0 if stopped)
+ * [6-7] batt_mv       uint16_t LE  battery voltage in mV, 0xFFFF if gauge unavailable
+ * [8]   batt_soc      uint8_t      battery charge 0-100 (%), 0xFF if gauge unavailable
  */
 
 /* ── Data stream packet types ──────────────────────────────────

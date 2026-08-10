@@ -6,6 +6,7 @@
 
 #include "ble_service.h"
 #include "sensors/sensor_manager.h"
+#include "sensors/battery_gauge.h"
 #include "storage/data_store.h"
 
 LOG_MODULE_REGISTER(ble_svc, LOG_LEVEL_INF);
@@ -60,24 +61,42 @@ static const struct bt_gatt_attr *data_attr;
 
 /* ── Helpers ─────────────────────────────────────────────────── */
 
+#define STATUS_PKT_LEN 9
+
+static void build_status_pkt(uint8_t pkt[STATUS_PKT_LEN])
+{
+	struct capture_config cfg;
+	sensor_manager_get_config(&cfg);
+
+	uint16_t batt_mv;
+	uint8_t  batt_soc;
+
+	if (battery_gauge_read(&batt_mv, &batt_soc) != 0) {
+		/* Sentinel: gauge unavailable/unreadable this cycle. */
+		batt_mv  = 0xFFFFU;
+		batt_soc = 0xFFU;
+	}
+
+	pkt[0] = (uint8_t)board_state;
+	pkt[1] = (uint8_t)(data_store_imu_count() & 0xFFU);
+	pkt[2] = (uint8_t)(data_store_imu_count() >> 8U);
+	pkt[3] = (uint8_t)data_store_env_count();
+	pkt[4] = (uint8_t)(board_state == BOARD_CAPTURING ? cfg.imu_hz : 0U);
+	pkt[5] = (uint8_t)(board_state == BOARD_CAPTURING ? cfg.env_interval_s : 0U);
+	pkt[6] = (uint8_t)(batt_mv & 0xFFU);
+	pkt[7] = (uint8_t)(batt_mv >> 8U);
+	pkt[8] = batt_soc;
+}
+
 static void send_status_notify(void)
 {
 	if (!status_notif_enabled || !current_conn || !status_attr) {
 		return;
 	}
 
-	struct capture_config cfg;
-	sensor_manager_get_config(&cfg);
+	uint8_t pkt[STATUS_PKT_LEN];
 
-	uint8_t pkt[6] = {
-		(uint8_t)board_state,
-		(uint8_t)(data_store_imu_count() & 0xFFU),
-		(uint8_t)(data_store_imu_count() >> 8U),
-		(uint8_t)data_store_env_count(),
-		(uint8_t)(board_state == BOARD_CAPTURING ? cfg.imu_hz : 0U),
-		(uint8_t)(board_state == BOARD_CAPTURING ? cfg.env_interval_s : 0U),
-	};
-
+	build_status_pkt(pkt);
 	bt_gatt_notify(current_conn, status_attr, pkt, sizeof(pkt));
 }
 
@@ -331,18 +350,9 @@ static ssize_t status_read(struct bt_conn *conn,
 			   const struct bt_gatt_attr *attr,
 			   void *buf, uint16_t len, uint16_t offset)
 {
-	struct capture_config cfg;
-	sensor_manager_get_config(&cfg);
+	uint8_t pkt[STATUS_PKT_LEN];
 
-	uint8_t pkt[6] = {
-		(uint8_t)board_state,
-		(uint8_t)(data_store_imu_count() & 0xFFU),
-		(uint8_t)(data_store_imu_count() >> 8U),
-		(uint8_t)data_store_env_count(),
-		(uint8_t)(board_state == BOARD_CAPTURING ? cfg.imu_hz : 0U),
-		(uint8_t)(board_state == BOARD_CAPTURING ? cfg.env_interval_s : 0U),
-	};
-
+	build_status_pkt(pkt);
 	return bt_gatt_attr_read(conn, attr, buf, len, offset, pkt, sizeof(pkt));
 }
 

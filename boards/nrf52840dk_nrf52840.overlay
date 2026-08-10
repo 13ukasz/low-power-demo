@@ -53,7 +53,15 @@
 	pinctrl-1 = <&i2c0_sleep>;
 	pinctrl-names = "default", "sleep";
 	clock-frequency = <I2C_BITRATE_STANDARD>;
+};
 
+/ {
+	aliases {
+		i2c-bus = &i2c0;
+	};
+};
+
+&i2c0 {
 	bmi270: bmi270@68 {
 		compatible = "bosch,bmi270";
 		reg = <0x68>;

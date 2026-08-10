@@ -45,3 +45,21 @@ Connect the nRF52840 DK via USB, then:
 ```bash
 west flash
 ```
+
+## Building for the custom board (lpd52840)
+
+The repo registers itself as a Zephyr module (`zephyr/module.yml`, `board_root: .`), so the custom board is auto-discovered after `west update` — no `-DBOARD_ROOT` needed:
+
+```bash
+cd ~/workdir/low-power-demo
+west update
+west build -b lpd52840/nrf52840 -p always -d build/lpd52840 .
+```
+
+## Flashing (lpd52840)
+
+Connect the custom board via its debug probe, then:
+
+```bash
+west flash -d build/lpd52840
+```
