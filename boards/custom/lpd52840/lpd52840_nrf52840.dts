@@ -24,18 +24,40 @@
 	};
 
 	/* Power-gate switches for onboard rails, controlled by GPIO. */
-	i2c_vdd: regulator-i2c-vdd {
-		compatible = "regulator-fixed";
-		regulator-name = "VDD_I2C_EN";
+	i2c_vdd: power-domain-i2c-vdd {
+		compatible = "power-domain-gpio";
 		enable-gpios = <&gpio0 5 GPIO_ACTIVE_HIGH>;
-		regulator-boot-on;
 		startup-delay-us = <5000>;
+		off-on-delay-us = <5000>;
 		/*
-		 * Must be on before sensor drivers probe (POST_KERNEL prio 90) -
-		 * regulator-fixed init runs at prio 75, so boot-on is early enough.
-		 * startup-delay-us covers load-switch/decoupling-cap settling and
-		 * BME280 power-on-reset time - BMI270 tolerated the race, BME280
-		 * didn't (ID read failed: -5 without this).
+		 * CORRECTED (per hardware designer): this only switches the
+		 * I2C bus pull-up resistors, not chip VDD. BMI270/BME280/
+		 * MAX17048 are powered continuously regardless of this
+		 * domain's state - cutting it only breaks I2C communication
+		 * (bus lines float without pull-ups). Chip-internal state
+		 * (BMI270 ACC_EN/GYR_EN, BME280 sleep mode, any-motion
+		 * detection, INT1/INT2 assertion) is unaffected either way -
+		 * those are controlled by each sensor's own PM_DEVICE action,
+		 * not by this rail. The original comment here claimed the
+		 * settling delay was for "BME280 power-on-reset" - that
+		 * diagnosis was wrong (no VDD cycling happens); the real
+		 * cause of the observed -5 ID-read failures without the delay
+		 * is most likely bus lines not yet settled to a valid logic
+		 * level immediately after the pull-ups re-engage.
+		 *
+		 * PM_DEVICE power domain (not regulator-fixed) - BMI270/BME280
+		 * declare `power-domain = <&i2c_vdd>;` and are managed via
+		 * pm_device_runtime_get/put(), which cascades to this domain
+		 * automatically. Domain boots ACTIVE (no zephyr,pm-device-
+		 * runtime-auto here) because sensor drivers probe at POST_KERNEL
+		 * before app code runs and need the bus usable for chip-ID reads;
+		 * app code (sensor_manager_init()) calls pm_device_runtime_enable()
+		 * on this domain once, after boot-time sensor detection, to drop
+		 * into runtime-managed idle-off state (pull-ups released,
+		 * chips still powered, no I2C traffic possible until re-claimed).
+		 * startup-delay-us / off-on-delay-us cover load-switch/pull-up
+		 * bus-line settling. off-on-delay-us applies on every runtime
+		 * resume, not just boot.
 		 */
 	};
 
@@ -55,14 +77,21 @@
 	};
 
 	/*
-	 * Sensor/battery interrupt lines with no dedicated driver binding yet.
-	 * Consumed generically via DT_PATH(zephyr_user, ..._gpios).
-	 * Polarity is a placeholder - confirm against actual BMI270/fuel-gauge
-	 * IC configuration.
+	 * Sensor/battery interrupt lines.
+	 * BMI270 polarity confirmed against the Zephyr driver itself
+	 * (drivers/sensor/bosch/bmi270/bmi270.c: bmi270_init_interrupts()
+	 * only sets BMI270_INT_IO_CTRL_OUTPUT_EN, leaving the LVL bit at 0 -
+	 * push-pull, ACTIVE LOW) - was wrongly ACTIVE_HIGH here before.
+	 * The real wiring the driver uses is `irq-gpios` on the bmi270 node
+	 * itself (see boards/lpd52840_nrf52840.overlay); these bmi-int*
+	 * entries are kept as a generic zephyr_user reference to the same
+	 * physical pins for code that doesn't want to go through the sensor
+	 * API. bat-int (MAX17048 ALERT, no Zephyr driver) is still a
+	 * placeholder - not yet confirmed against hardware.
 	 */
 	zephyr_user: zephyr,user {
-		bmi-int1-gpios = <&gpio0 11 GPIO_ACTIVE_HIGH>;
-		bmi-int2-gpios = <&gpio0 12 GPIO_ACTIVE_HIGH>;
+		bmi-int1-gpios = <&gpio0 11 GPIO_ACTIVE_LOW>;
+		bmi-int2-gpios = <&gpio0 12 GPIO_ACTIVE_LOW>;
 		bat-int-gpios = <&gpio1 9 GPIO_ACTIVE_LOW>;
 	};
 

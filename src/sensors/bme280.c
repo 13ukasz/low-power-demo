@@ -1,6 +1,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/sensor.h>
+#include <zephyr/pm/device_runtime.h>
 #include <zephyr/logging/log.h>
 
 #include "bme280.h"
@@ -114,6 +115,18 @@ int bme280_sensor_init(void)
 void bme280_sensor_start(void)
 {
 	if (bme280_dev) {
+		/* Resume (cascades to the i2c_vdd power domain if this is
+		 * the first claim) before the sampling thread's first fetch -
+		 * bme280_sample_fetch_helper() refuses to fetch while the
+		 * driver reports itself suspended. */
+		pm_device_runtime_get(bme280_dev);
 		k_sem_give(&env_start_sem);
+	}
+}
+
+void bme280_sensor_stop(void)
+{
+	if (bme280_dev) {
+		pm_device_runtime_put(bme280_dev);
 	}
 }

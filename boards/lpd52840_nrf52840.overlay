@@ -1,7 +1,32 @@
 /*
  * I2C1: SDA=P0.08, SCL=P1.08 (already enabled in board dts)
- * VDD_I2C_EN (P0.05) gates the bus pull-ups - powered on in main.c
- * via the i2c-vdd regulator before sensor_manager_init().
+ * VDD_I2C_EN (P0.05) gates the bus pull-ups - i2c_vdd is a PM_DEVICE
+ * power domain (see board dts). Both sensors below declare
+ * power-domain = <&i2c_vdd> + zephyr,pm-device-runtime-auto, so the
+ * domain is claimed/released automatically via each sensor's own
+ * pm_device_runtime_get/put() (called from src/sensors/*.c around
+ * capture start/stop) - no manual rail handling needed in main.c.
+ *
+ * bmi270 irq-gpios: INT1=P0.11, INT2=P0.12, both GPIO_ACTIVE_LOW -
+ * confirmed against the driver's own bmi270_init_interrupts()
+ * (push-pull, LVL bit left 0 = active low). Used for the Zephyr
+ * sensor trigger API (SENSOR_TRIG_MOTION on INT1).
+ *
+ * compatible includes "bosch,bmi270-base": the driver's own
+ * BMI270_FEATURE(inst) macro (bmi270.c) picks between two internal
+ * feature-config structs based on DT_INST_NODE_HAS_COMPAT(inst,
+ * bosch_bmi270_base) - only the "base" variant has .anymo_1/.anymo_2
+ * populated (needed for SENSOR_TRIG_MOTION / bmi270_anymo_config()).
+ * There's no separate "bosch,bmi270-base.yaml" binding - this string
+ * is purely a feature-select flag the driver checks directly, still
+ * resolves to the real "bosch,bmi270" binding for everything else.
+ *
+ * NOTE: reintroduced after a revert - this exact wiring previously
+ * caused idle current to regress hard (9mA -> 16mA -> 26mA across
+ * two blind fix attempts). Reintroduced this time with a register-
+ * level diagnostic dump (see bmi270.c) instead of guessing again -
+ * see docs/low_power_optimization_changelog.md Phase 5 for the
+ * full history.
  */
 
 / {
@@ -12,14 +37,19 @@
 
 &i2c1 {
 	bmi270: bmi270@68 {
-		compatible = "bosch,bmi270";
+		compatible = "bosch,bmi270-base", "bosch,bmi270";
 		reg = <0x68>;
 		status = "okay";
+		power-domain = <&i2c_vdd>;
+		zephyr,pm-device-runtime-auto;
+		irq-gpios = <&gpio0 11 GPIO_ACTIVE_LOW>, <&gpio0 12 GPIO_ACTIVE_LOW>;
 	};
 
 	bme280: bme280@76 {
 		compatible = "bosch,bme280";
 		reg = <0x76>;
 		status = "okay";
+		power-domain = <&i2c_vdd>;
+		zephyr,pm-device-runtime-auto;
 	};
 };

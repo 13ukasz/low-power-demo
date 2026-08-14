@@ -21,6 +21,17 @@ LOG_MODULE_REGISTER(data_store, LOG_LEVEL_INF);
 #define ENV_NVS_META_ID   65U
 #define IMU_NVS_META_ID   66U
 
+/* Persist ENV meta (env_write_idx/env_count) every N pushes instead of
+ * every single one - cuts flash program/erase energy and wear (was 2
+ * writes/push: sample + meta, every ENV interval). Samples written
+ * between meta snapshots aren't lost on an unexpected reset: the boot
+ * recovery scan in data_store_init() replays forward from the last
+ * snapshot using each sample's own ts_ms to spot genuinely fresh writes.
+ */
+#define ENV_META_WRITE_INTERVAL 8U
+
+static void env_save_meta(void);
+
 /* ── IMU flash ring geometry ─────────────────────────────────────
  * Reader (bmi270.c) pushes into a double-buffered RAM staging area;
  * a background writer thread drains full buffers to external QSPI
@@ -113,6 +124,52 @@ int data_store_init(void)
 	if (nr == sizeof(meta)) {
 		env_write_idx = meta[0];
 		env_count     = meta[1];
+
+		/* Replay-tolerant recovery: up to ENV_META_WRITE_INTERVAL-1
+		 * samples may have been written after this meta snapshot but
+		 * before an unexpected reset. Scan the candidate slots right
+		 * after env_write_idx and accept them as long as each one's
+		 * ts_ms keeps increasing - that's only true for a genuine
+		 * chain of fresh writes, not stale/never-written slots.
+		 */
+		struct env_sample baseline;
+		bool have_baseline = false;
+
+		if (env_count > 0U) {
+			uint16_t last_slot = (uint16_t)((env_write_idx - 1U) % ENV_NVS_MAX);
+			ssize_t br = nvs_read(&nvs_store, ENV_NVS_ID_BASE + last_slot,
+					      &baseline, sizeof(baseline));
+			have_baseline = (br == sizeof(baseline));
+		}
+
+		uint32_t last_ts   = have_baseline ? baseline.ts_ms : 0U;
+		uint16_t recovered = 0U;
+
+		for (uint16_t i = 0; i < ENV_META_WRITE_INTERVAL - 1U; i++) {
+			uint16_t cand_slot = (uint16_t)((env_write_idx + i) % ENV_NVS_MAX);
+			struct env_sample cand;
+			ssize_t cr = nvs_read(&nvs_store, ENV_NVS_ID_BASE + cand_slot,
+					      &cand, sizeof(cand));
+
+			if (cr != sizeof(cand)) {
+				break;
+			}
+			if (have_baseline && cand.ts_ms <= last_ts) {
+				break;
+			}
+
+			last_ts       = cand.ts_ms;
+			have_baseline = true;
+			recovered++;
+		}
+
+		if (recovered > 0U) {
+			env_write_idx += recovered;
+			env_count = (uint16_t)MIN(env_count + recovered, ENV_NVS_MAX);
+			env_save_meta();
+			LOG_INF("NVS: replay recovered %u extra ENV sample(s)", recovered);
+		}
+
 		LOG_INF("NVS: recovered %u ENV samples (next slot %u)",
 			env_count, env_write_idx);
 	} else {
@@ -379,7 +436,14 @@ int data_store_env_push(const struct env_sample *s)
 	if (env_count < ENV_NVS_MAX) {
 		env_count++;
 	}
-	env_save_meta();
+
+	/* Persist meta every ENV_META_WRITE_INTERVAL pushes, plus always on
+	 * the very first one (establishes a baseline so the replay scan in
+	 * data_store_init() has something to recover forward from, even if
+	 * a reset happens before the first regular checkpoint). */
+	if (env_write_idx == 1U || (env_write_idx % ENV_META_WRITE_INTERVAL) == 0U) {
+		env_save_meta();
+	}
 
 	k_mutex_unlock(&env_mutex);
 	return 0;

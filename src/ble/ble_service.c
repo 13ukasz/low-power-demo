@@ -1,6 +1,9 @@
 #include <zephyr/kernel.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/gatt.h>
+#include <zephyr/device.h>
+#include <zephyr/devicetree.h>
+#include <zephyr/pm/device_runtime.h>
 #include <zephyr/logging/log.h>
 #include <string.h>
 
@@ -10,6 +13,12 @@
 #include "storage/data_store.h"
 
 LOG_MODULE_REGISTER(ble_svc, LOG_LEVEL_INF);
+
+/* MAX17048 battery gauge isn't a Zephyr device (raw i2c_write/read in
+ * battery_gauge.c) - it votes directly on the i2c_vdd power domain
+ * around the connected window, since build_status_pkt() reads it on
+ * every status notify while connected. */
+static const struct device *i2c_vdd_dev = DEVICE_DT_GET(DT_NODELABEL(i2c_vdd));
 
 /* ── UUIDs ───────────────────────────────────────────────────── */
 #define BT_UUID_LP_SVC_VAL \
@@ -42,6 +51,26 @@ typedef enum {
 } board_state_t;
 
 static volatile board_state_t board_state = BOARD_IDLE;
+
+/* ── Connection parameter profiles ───────────────────────────────
+ * Radio current scales ~exponentially with connInterval (Tosi et al.,
+ * see docs/low_power_optimization_plan.md). Fast params are only
+ * needed while BOARD_TRANSFERRING; the rest of the connection's
+ * lifetime (idle or capturing-only) uses the slow profile.
+ */
+static const struct bt_le_conn_param conn_param_fast = {
+	.interval_min = 6,    /* 7.5 ms */
+	.interval_max = 12,   /* 15 ms  */
+	.latency      = 0,
+	.timeout      = 400,  /* 4 s supervision */
+};
+
+static const struct bt_le_conn_param conn_param_slow = {
+	.interval_min = 80,   /* 100 ms */
+	.interval_max = 160,  /* 200 ms */
+	.latency      = 4,    /* up to ~1s effective interval when skipped */
+	.timeout      = 1000, /* 10 s supervision */
+};
 
 #define XFER_TYPE_IMU 0x01U
 #define XFER_TYPE_ENV 0x02U
@@ -239,6 +268,9 @@ static void xfer_thread_fn(void *a, void *b, void *c)
 xfer_done:
 		board_state = sensor_manager_is_running()
 			      ? BOARD_CAPTURING : BOARD_IDLE;
+		if (current_conn) {
+			bt_conn_le_param_update(current_conn, &conn_param_slow);
+		}
 		send_status_notify();
 	}
 }
@@ -282,7 +314,6 @@ static ssize_t ctrl_write(struct bt_conn *conn,
 			  const void *buf, uint16_t len,
 			  uint16_t offset, uint8_t flags)
 {
-	ARG_UNUSED(conn);
 	ARG_UNUSED(attr);
 	ARG_UNUSED(offset);
 	ARG_UNUSED(flags);
@@ -323,6 +354,7 @@ static ssize_t ctrl_write(struct bt_conn *conn,
 			xfer_type   = (cmd == CMD_TRANSFER_IMU)
 				      ? XFER_TYPE_IMU : XFER_TYPE_ENV;
 			board_state = BOARD_TRANSFERRING;
+			bt_conn_le_param_update(conn, &conn_param_fast);
 			k_sem_give(&xfer_sem);
 			LOG_INF("Transfer %s requested",
 				(xfer_type == XFER_TYPE_IMU) ? "IMU" : "ENV");
@@ -431,15 +463,14 @@ void ble_service_on_connected(struct bt_conn *conn)
 {
 	current_conn = bt_conn_ref(conn);
 
-	/* Request preferred connection parameters for lower latency.
+	/* Resume the i2c_vdd domain before the first status read below -
+	 * battery_gauge_read() needs the MAX17048 powered. */
+	pm_device_runtime_get(i2c_vdd_dev);
+
+	/* Default to the slow profile - fast params are only requested for
+	 * the duration of an actual bulk transfer (see ctrl_write()).
 	 * iOS Central initiates MTU exchange automatically — no action needed here. */
-	struct bt_le_conn_param params = {
-		.interval_min = 6,   /* 7.5 ms */
-		.interval_max = 12,  /* 15 ms  */
-		.latency      = 0,
-		.timeout      = 400, /* 4 s supervision */
-	};
-	bt_conn_le_param_update(current_conn, &params);
+	bt_conn_le_param_update(current_conn, &conn_param_slow);
 
 	send_status_notify();
 	LOG_INF("BLE connected");
@@ -455,12 +486,19 @@ void ble_service_on_disconnected(void)
 	status_notif_enabled = false;
 	data_notif_enabled   = false;
 
-	/* Stop capture on disconnect */
-	if (board_state == BOARD_CAPTURING) {
+	/* Stop capture on disconnect - gate on actual sensor state, not
+	 * board_state. A disconnect while BOARD_TRANSFERRING (transfer
+	 * requested mid-capture, then dropped before xfer_done ran) used
+	 * to skip this entirely, leaving the IMU thread sampling forever
+	 * in the background with no BLE-visible indication. */
+	if (sensor_manager_is_running()) {
 		sensor_manager_stop();
 		data_store_imu_flush();
 	}
 	board_state = BOARD_IDLE;
+
+	/* Release the vote taken in ble_service_on_connected(). */
+	pm_device_runtime_put(i2c_vdd_dev);
 
 	LOG_INF("BLE disconnected");
 }
