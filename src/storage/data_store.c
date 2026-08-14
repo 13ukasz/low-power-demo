@@ -1,7 +1,10 @@
 #include <zephyr/kernel.h>
+#include <zephyr/device.h>
+#include <zephyr/devicetree.h>
 #include <zephyr/drivers/flash.h>
 #include <zephyr/fs/nvs.h>
 #include <zephyr/storage/flash_map.h>
+#include <zephyr/sys/util.h>
 #include <zephyr/logging/log.h>
 #include <string.h>
 
@@ -12,17 +15,59 @@ LOG_MODULE_REGISTER(data_store, LOG_LEVEL_INF);
 /* ── NVS keys ────────────────────────────────────────────────────
  * IDs 1-64  : ENV samples (circular)
  * ID  65    : env write index (persisted for reboot recovery)
+ * ID  66    : IMU flash ring meta (persisted for reboot recovery)
  */
 #define ENV_NVS_ID_BASE    1U
 #define ENV_NVS_META_ID   65U
+#define IMU_NVS_META_ID   66U
 
-/* ── IMU ring buffer ─────────────────────────────────────────── */
-static struct imu_sample imu_buf[IMU_BUF_CAPACITY];
-static uint32_t imu_write_idx;    /* next write slot              */
-static uint32_t imu_total;        /* total samples ever written   */
+/* ── IMU flash ring geometry ─────────────────────────────────────
+ * Reader (bmi270.c) pushes into a double-buffered RAM staging area;
+ * a background writer thread drains full buffers to external QSPI
+ * flash one sector at a time. Same pattern proven in
+ * samples/imu_flash_stream_test (110-116ms erase+write per 4KB sector,
+ * no I2C reader stall observed on real hardware).
+ */
+#define IMU_SECTOR_SAMPLES  256U
+#define IMU_SECTOR_BYTES    (IMU_SECTOR_SAMPLES * sizeof(struct imu_sample))
+
+#if DT_NODE_EXISTS(DT_NODELABEL(w25q128jv))
+#define IMU_FLASH_NODE          DT_NODELABEL(w25q128jv)
+#define IMU_FLASH_PRESENT       1
+#define IMU_FLASH_TOTAL_BYTES   (DT_PROP(IMU_FLASH_NODE, size) / 8U)
+#define IMU_SECTOR_COUNT        (IMU_FLASH_TOTAL_BYTES / IMU_SECTOR_BYTES)
+#else
+#define IMU_FLASH_PRESENT       0
+#define IMU_SECTOR_COUNT        1U   /* no external flash on this board */
+#endif
+
+BUILD_ASSERT(IMU_SECTOR_BYTES == 4096, "sector size assumption drifted");
+
+/* ── IMU double-buffer + flash ring state ────────────────────────── */
+static struct imu_sample imu_chunk[2][IMU_SECTOR_SAMPLES];
+static uint32_t          imu_idx;      /* fill count of the active chunk */
+static int                imu_active;   /* which chunk is being filled: 0/1 */
 static K_MUTEX_DEFINE(imu_mutex);
 
-/* ── NVS state ───────────────────────────────────────────────── */
+static const struct device *imu_flash_dev;
+static uint32_t imu_sector_write_idx;   /* next sector to write on flash  */
+static uint32_t imu_sectors_filled;     /* completed sectors, capped      */
+
+static uint32_t imu_ready_idx;
+static uint32_t imu_ready_count;
+static K_SEM_DEFINE(imu_chunk_ready, 0, 1);
+static K_SEM_DEFINE(imu_buf_free_0, 1, 1);
+static K_SEM_DEFINE(imu_buf_free_1, 1, 1);
+static struct k_sem *imu_buf_free[2] = { &imu_buf_free_0, &imu_buf_free_1 };
+
+#define IMU_WRITER_STACK_SIZE 2048
+#define IMU_WRITER_PRIORITY   5
+
+K_THREAD_STACK_DEFINE(imu_writer_stack, IMU_WRITER_STACK_SIZE);
+static struct k_thread imu_writer_thread;
+static void imu_writer_fn(void *a, void *b, void *c);
+
+/* ── NVS state (ENV samples + both meta records) ─────────────────── */
 static struct nvs_fs nvs_store;
 static uint16_t     env_write_idx;   /* next slot to write (0-based mod ENV_NVS_MAX) */
 static uint16_t     env_count;       /* samples currently stored   */
@@ -31,9 +76,9 @@ static K_MUTEX_DEFINE(env_mutex);
 /* ── Init ────────────────────────────────────────────────────── */
 int data_store_init(void)
 {
-	/* IMU ring buffer starts empty */
-	imu_write_idx = 0;
-	imu_total     = 0;
+	/* IMU staging buffers start empty */
+	imu_active = 0;
+	imu_idx    = 0;
 
 	/* Mount NVS on storage_partition */
 	nvs_store.flash_device = FIXED_PARTITION_DEVICE(storage_partition);
@@ -76,17 +121,48 @@ int data_store_init(void)
 		LOG_INF("NVS: fresh start");
 	}
 
+	/* External QSPI flash for IMU ring (board-dependent) */
+#if IMU_FLASH_PRESENT
+	imu_flash_dev = DEVICE_DT_GET(IMU_FLASH_NODE);
+	if (!device_is_ready(imu_flash_dev)) {
+		LOG_ERR("QSPI flash not ready");
+		imu_flash_dev = NULL;
+	}
+#else
+	imu_flash_dev = NULL;
+	LOG_WRN("No external QSPI flash on this board - IMU capacity limited to %u samples",
+		2U * IMU_SECTOR_SAMPLES);
+#endif
+
+	if (imu_flash_dev) {
+		uint32_t imeta[2] = {0, 0};  /* [sector_write_idx, sectors_filled] */
+		ssize_t inr = nvs_read(&nvs_store, IMU_NVS_META_ID, imeta, sizeof(imeta));
+
+		if (inr == sizeof(imeta)) {
+			imu_sector_write_idx = imeta[0];
+			imu_sectors_filled   = imeta[1];
+			LOG_INF("QSPI flash: recovered %u IMU sectors (%u samples, next sector %u)",
+				imu_sectors_filled,
+				imu_sectors_filled * IMU_SECTOR_SAMPLES,
+				imu_sector_write_idx);
+		} else {
+			imu_sector_write_idx = 0;
+			imu_sectors_filled   = 0;
+			LOG_INF("QSPI flash: fresh start, capacity %u samples",
+				IMU_SECTOR_COUNT * IMU_SECTOR_SAMPLES);
+		}
+	}
+
+	k_thread_create(&imu_writer_thread, imu_writer_stack, IMU_WRITER_STACK_SIZE,
+			imu_writer_fn, NULL, NULL, NULL,
+			IMU_WRITER_PRIORITY, 0, K_NO_WAIT);
+	k_thread_name_set(&imu_writer_thread, "imu_flash_wr");
+
 	return 0;
 }
 
 void data_store_clear(void)
 {
-	k_mutex_lock(&imu_mutex, K_FOREVER);
-	imu_write_idx = 0;
-	imu_total     = 0;
-	memset(imu_buf, 0, sizeof(imu_buf));
-	k_mutex_unlock(&imu_mutex);
-
 	k_mutex_lock(&env_mutex, K_FOREVER);
 	nvs_clear(&nvs_store);
 	/* Re-mount after clear */
@@ -95,61 +171,186 @@ void data_store_clear(void)
 	env_count     = 0;
 	k_mutex_unlock(&env_mutex);
 
+	k_mutex_lock(&imu_mutex, K_FOREVER);
+	imu_active           = 0;
+	imu_idx              = 0;
+	imu_sector_write_idx = 0;
+	imu_sectors_filled   = 0;
+	k_mutex_unlock(&imu_mutex);
+
 	LOG_INF("Storage cleared");
 }
 
-/* ── IMU ring buffer ─────────────────────────────────────────── */
+/* ── IMU flash ring ──────────────────────────────────────────── */
+
+static void imu_save_meta(void)
+{
+	uint32_t meta[2] = { imu_sector_write_idx, imu_sectors_filled };
+
+	nvs_write(&nvs_store, IMU_NVS_META_ID, meta, sizeof(meta));
+}
+
+/* Background drain: erase+write one completed chunk to flash, then
+ * release its RAM buffer back to the reader. Runs at lower priority
+ * than the IMU sampling thread so erase/write latency (~110ms/sector,
+ * measured in samples/imu_flash_stream_test) never blocks sampling -
+ * the two threads only ever hand off full buffers, never share one
+ * while it's in use.
+ */
+static void imu_writer_fn(void *a, void *b, void *c)
+{
+	ARG_UNUSED(a);
+	ARG_UNUSED(b);
+	ARG_UNUSED(c);
+
+	while (1) {
+		k_sem_take(&imu_chunk_ready, K_FOREVER);
+
+		uint32_t idx   = imu_ready_idx;
+		uint32_t count = imu_ready_count;
+
+		if (imu_flash_dev) {
+			off_t offset = (off_t)imu_sector_write_idx * IMU_SECTOR_BYTES;
+			int rc = flash_erase(imu_flash_dev, offset, IMU_SECTOR_BYTES);
+
+			if (rc) {
+				LOG_ERR("IMU flash erase failed at 0x%lx (%d)",
+					(long)offset, rc);
+			} else {
+				rc = flash_write(imu_flash_dev, offset, imu_chunk[idx],
+						  count * sizeof(struct imu_sample));
+				if (rc) {
+					LOG_ERR("IMU flash write failed at 0x%lx (%d)",
+						(long)offset, rc);
+				}
+			}
+
+			if (!rc) {
+				k_mutex_lock(&imu_mutex, K_FOREVER);
+				imu_sector_write_idx =
+					(imu_sector_write_idx + 1U) % IMU_SECTOR_COUNT;
+				if (imu_sectors_filled < IMU_SECTOR_COUNT) {
+					imu_sectors_filled++;
+				}
+				k_mutex_unlock(&imu_mutex);
+				imu_save_meta();
+			}
+		}
+
+		k_sem_give(imu_buf_free[idx]);
+	}
+}
+
+/* Hand the active chunk to the writer and switch to the other one.
+ * Blocks briefly if the writer hasn't finished draining that other
+ * chunk yet (backpressure, same as imu_flash_stream_test's buf_free
+ * gate) - normally a no-op since sampling a chunk takes far longer
+ * than erasing+writing one.
+ */
+static void imu_flip_chunk(void)
+{
+	k_mutex_lock(&imu_mutex, K_FOREVER);
+	uint32_t count = imu_idx;
+
+	if (count == 0) {
+		k_mutex_unlock(&imu_mutex);
+		return;
+	}
+
+	int old_active = imu_active;
+
+	imu_ready_idx   = old_active;
+	imu_ready_count = count;
+	imu_active     ^= 1;
+	imu_idx         = 0;
+	int new_active  = imu_active;
+	k_mutex_unlock(&imu_mutex);
+
+	k_sem_give(&imu_chunk_ready);
+
+	if (k_sem_take(imu_buf_free[new_active], K_MSEC(200)) != 0) {
+		LOG_WRN("IMU flash writer lagging - stalling for free buffer");
+		k_sem_take(imu_buf_free[new_active], K_FOREVER);
+	}
+}
 
 void data_store_imu_push(const struct imu_sample *s)
 {
 	k_mutex_lock(&imu_mutex, K_FOREVER);
-	imu_buf[imu_write_idx] = *s;
-	imu_write_idx = (imu_write_idx + 1U) % IMU_BUF_CAPACITY;
-	imu_total++;
+	imu_chunk[imu_active][imu_idx++] = *s;
+	bool full = (imu_idx == IMU_SECTOR_SAMPLES);
 	k_mutex_unlock(&imu_mutex);
+
+	if (full) {
+		imu_flip_chunk();
+	}
+}
+
+void data_store_imu_flush(void)
+{
+	imu_flip_chunk();
 }
 
 uint32_t data_store_imu_count(void)
 {
 	k_mutex_lock(&imu_mutex, K_FOREVER);
-	uint32_t cnt = (imu_total < IMU_BUF_CAPACITY) ? imu_total : IMU_BUF_CAPACITY;
+	uint32_t count = imu_sectors_filled * IMU_SECTOR_SAMPLES + imu_idx;
 	k_mutex_unlock(&imu_mutex);
-	return cnt;
+	return count;
 }
 
 uint32_t data_store_imu_read(uint32_t offset, struct imu_sample *out, uint32_t n)
 {
 	k_mutex_lock(&imu_mutex, K_FOREVER);
 
-	uint32_t count = (imu_total < IMU_BUF_CAPACITY) ? imu_total : IMU_BUF_CAPACITY;
+	uint32_t flushed = imu_sectors_filled * IMU_SECTOR_SAMPLES;
+	uint32_t total    = flushed + imu_idx;
 
-	if (offset >= count) {
+	if (offset >= total) {
 		k_mutex_unlock(&imu_mutex);
 		return 0;
 	}
-
-	if (n > count - offset) {
-		n = count - offset;
+	if (n > total - offset) {
+		n = total - offset;
 	}
 
-	/* Oldest physical index */
-	uint32_t oldest = (imu_total > IMU_BUF_CAPACITY) ? imu_write_idx : 0U;
+	/* Oldest surviving flushed sector (ring wraps at sector granularity,
+	 * same "has it wrapped yet" logic as the old RAM ring / ENV NVS ring). */
+	uint32_t oldest_sector = (imu_sectors_filled >= IMU_SECTOR_COUNT)
+				  ? imu_sector_write_idx : 0U;
 
-	for (uint32_t i = 0; i < n; i++) {
-		uint32_t phys = (oldest + offset + i) % IMU_BUF_CAPACITY;
-		out[i] = imu_buf[phys];
+	uint32_t read = 0;
+
+	while (read < n) {
+		uint32_t logical = offset + read;
+
+		if (logical < flushed) {
+			uint32_t sector = (oldest_sector + logical / IMU_SECTOR_SAMPLES)
+					   % IMU_SECTOR_COUNT;
+			uint32_t slot   = logical % IMU_SECTOR_SAMPLES;
+			off_t off = (off_t)sector * IMU_SECTOR_BYTES
+				    + slot * sizeof(struct imu_sample);
+
+			uint32_t want = MIN(n - read,
+					     MIN(IMU_SECTOR_SAMPLES - slot, flushed - logical));
+
+			int rc = flash_read(imu_flash_dev, off, &out[read],
+					     want * sizeof(struct imu_sample));
+			if (rc) {
+				LOG_ERR("IMU flash read failed at 0x%lx (%d)", (long)off, rc);
+				break;
+			}
+			read += want;
+		} else {
+			uint32_t slot = logical - flushed;
+
+			out[read] = imu_chunk[imu_active][slot];
+			read++;
+		}
 	}
 
 	k_mutex_unlock(&imu_mutex);
-	return n;
-}
-
-void data_store_imu_reset(void)
-{
-	k_mutex_lock(&imu_mutex, K_FOREVER);
-	imu_write_idx = 0;
-	imu_total     = 0;
-	k_mutex_unlock(&imu_mutex);
+	return read;
 }
 
 /* ── ENV NVS ─────────────────────────────────────────────────── */

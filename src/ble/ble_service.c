@@ -307,6 +307,7 @@ static ssize_t ctrl_write(struct bt_conn *conn,
 	case CMD_STOP_CAPTURE:
 		if (board_state == BOARD_CAPTURING) {
 			sensor_manager_stop();
+			data_store_imu_flush();
 			board_state = BOARD_IDLE;
 			LOG_INF("Capture stopped via BLE");
 		}
@@ -457,6 +458,7 @@ void ble_service_on_disconnected(void)
 	/* Stop capture on disconnect */
 	if (board_state == BOARD_CAPTURING) {
 		sensor_manager_stop();
+		data_store_imu_flush();
 	}
 	board_state = BOARD_IDLE;
 
