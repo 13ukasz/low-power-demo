@@ -1,6 +1,8 @@
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
+#include <zephyr/devicetree.h>
 #include <zephyr/drivers/i2c.h>
+#include <zephyr/pm/device_runtime.h>
 #include <zephyr/logging/log.h>
 
 #include "battery_gauge.h"
@@ -31,6 +33,13 @@ LOG_MODULE_REGISTER(battery_gauge, LOG_LEVEL_INF);
 #define I2C_NODE DT_ALIAS(i2c_bus)
 
 static const struct device *i2c_dev;
+
+/* i2c_vdd power domain (see board dts) - same pattern as bmi270.c/
+ * ble_service.c. sensor_manager_init() (called before battery_gauge_init()
+ * in main()) drops this domain to idle-off as its last step, so without
+ * claiming it here first, the MODE/CONFIG writes below silently NACK (-5)
+ * against dead pull-ups - the exact bug that broke the EnSleep write. */
+static const struct device *i2c_vdd_dev = DEVICE_DT_GET(DT_NODELABEL(i2c_vdd));
 
 static int read_reg16(uint8_t reg, uint16_t *out)
 {
@@ -85,6 +94,10 @@ int battery_gauge_init(void)
 		return -ENODEV;
 	}
 
+	/* Resume the bus for the one-time setup writes below - see
+	 * i2c_vdd_dev comment above. */
+	pm_device_runtime_get(i2c_vdd_dev);
+
 	/* One-time: allow the chip to honor CONFIG.SLEEP at all (ignored
 	 * otherwise). Only the two writable MODE bits (QuickStart/EnSleep)
 	 * are meaningful - writing just EnSleep=1 matches how known
@@ -93,6 +106,7 @@ int battery_gauge_init(void)
 
 	if (rc) {
 		LOG_ERR("MAX17048 EnSleep write failed (%d)", rc);
+		pm_device_runtime_put(i2c_vdd_dev);
 		return rc;
 	}
 
@@ -102,6 +116,7 @@ int battery_gauge_init(void)
 	 * connected path too (advertise, nobody connects, straight to
 	 * System OFF) - nothing else would have put it to sleep otherwise. */
 	rc = set_sleep(true);
+	pm_device_runtime_put(i2c_vdd_dev);
 	if (rc) {
 		LOG_ERR("MAX17048 initial sleep failed (%d)", rc);
 		return rc;

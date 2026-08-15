@@ -246,7 +246,20 @@ void bmi270_sensor_arm_motion_wake(void)
 	/* Accel only, low power-optimized ODR - just enough for the
 	 * any-motion engine to have live samples. Deliberately not using
 	 * bmi270_sensor_set_odr() here since that also sets gyro, which
-	 * the any-motion feature never evaluates. */
+	 * the any-motion feature never evaluates.
+	 *
+	 * Stayed at 25Hz after two failed attempts at 12.5Hz - both dropped
+	 * current a lot but broke System OFF wake entirely (not
+	 * intermittently). Register-level diagnostic (bmi270_debug_dump_anymo(),
+	 * removed again below) showed INT1_MAP_FEAT routing landed correctly
+	 * but ANYMO_1/ANYMO_2 (the feature config itself) read back all-zero -
+	 * inconclusive though, since it's unconfirmed whether that feature-
+	 * space address range is even meant to be byte-readable post-write
+	 * (no BMI270 datasheet available locally). Given the write code path
+	 * is identical to the working 25Hz case, this may be a chip/feature-
+	 * engine minimum-ODR requirement rather than a fixable bug in this
+	 * file - would need the actual datasheet to confirm either way, not
+	 * another blind guess. Not revisiting without that. */
 	struct sensor_value odr = { .val1 = 25, .val2 = 0 };
 
 	sensor_attr_set(bmi270_dev, SENSOR_CHAN_ACCEL_XYZ,
