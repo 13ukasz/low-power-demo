@@ -11,12 +11,6 @@
 
 LOG_MODULE_REGISTER(bmi270_sensor, LOG_LEVEL_INF);
 
-/* TEMPORARY diagnostic - ground truth on actual chip register state
- * instead of guessing from app code. See bmi270_debug_dump_power() in
- * the upstream driver (zephyr/drivers/sensor/bosch/bmi270/bmi270.c).
- * Remove both once the power investigation is done. */
-extern int bmi270_debug_dump_power(const struct device *dev);
-
 /* i2c_vdd power domain (see board dts) - claimed directly here, not via
  * bmi270_dev's own pm_device_runtime_get(), for the duration of the
  * any-motion arming writes only. See bmi270_sensor_arm_motion_wake(). */
@@ -160,15 +154,6 @@ int bmi270_sensor_init(void)
 		scale.val1 = 500;
 		sensor_attr_set(bmi270_dev, SENSOR_CHAN_GYRO_XYZ,
 				SENSOR_ATTR_FULL_SCALE, &scale);
-
-		/* TEMPORARY diagnostic - baseline state right after boot-time
-		 * detection/scale config, before anything in this session's
-		 * Phase 5 code (arm_motion_wake) touches the chip. This is
-		 * the auto-suspend state left by zephyr,pm-device-runtime-auto
-		 * (see bmi270_pm_action SUSPEND) - if GYR_EN already reads 1
-		 * here, the auto-suspend isn't doing what we think it is. */
-		LOG_INF("BMI270 diagnostic - baseline (post-init, pre-arm):");
-		bmi270_debug_dump_power(bmi270_dev);
 	}
 
 	k_thread_create(&imu_thread, imu_stack, IMU_STACK_SIZE,
@@ -212,19 +197,36 @@ static void motion_trigger_handler(const struct device *dev,
 	LOG_INF("BMI270 motion IRQ #%u @ %u ms", motion_count, k_uptime_get_32());
 }
 
-/* Arms continuous low-ODR any-motion detection as a System OFF / future
- * motion-gated-advertising wake source. Independent of capture start/
- * stop - detection + INT1 assertion are autonomous in the chip and need
- * no I2C transaction once armed, so the i2c_vdd domain is only claimed
- * for the duration of these register writes, not held forever.
+/* Arms continuous low-ODR any-motion detection as a System OFF wake
+ * source. Independent of capture start/stop.
  *
  * Deliberately claims i2c_vdd_dev directly instead of going through
  * pm_device_runtime_get(bmi270_dev): the latter would tie this call to
  * bmi270_pm_action()'s SUSPEND/RESUME (via the eventual matching put()),
- * which would clear ACC_EN and kill motion detection the moment the
- * domain claim is released - exactly what we don't want here. Real
- * capture (bmi270_sensor_start/stop) still uses the full bmi270_dev
- * claim, since that path genuinely wants ACC_EN cleared when it's done.
+ * which would clear ACC_EN and kill motion detection - exactly what we
+ * don't want here. Real capture (bmi270_sensor_start/stop) still uses
+ * the full bmi270_dev claim, since that path genuinely wants ACC_EN
+ * cleared when it's done.
+ *
+ * The domain claim is released again right after configuring (transient,
+ * not held for the whole awake window). An earlier version held it
+ * permanently, reasoning that BMI270's own interrupt handling needs I2C
+ * on every INT1 firing (to read+clear the interrupt-status register) and
+ * that a failed read (pull-ups down, logged as "bmi270: read interrupt
+ * status returned -5") might leave the latch stuck, and that nRF52's
+ * level-triggered System OFF wake would then fire instantly on a stuck-
+ * high pin - a sleep/wake/sleep/wake bounce paying a full boot cost each
+ * cycle. That reasoning was plausible but wrong in practice: holding the
+ * claim was field-confirmed to actually *break* wake entirely (no
+ * electrical explanation found - P0.11/INT1 isn't multiplexed with I2C -
+ * but the correlation was unambiguous via bisection) and cost an extra
+ * ~90µA in System OFF itself (P0.5/VDD_I2C_EN stays driven high across
+ * sys_poweroff() otherwise, since GPIO output state persists in the
+ * always-on domain). Transient release, combined with the raised
+ * 0.4g/150ms any-motion threshold (rare spurious triggers now) and the
+ * wake-pin level-check safety net in main.c's adv_sleep_work_handler()
+ * (defers sleep if the pin still reads active instead of committing),
+ * is the confirmed-working combination.
  *
  * Must be called AFTER sensor_manager_init() has enabled runtime PM on
  * the i2c_vdd domain - see git history / changelog for why calling it
@@ -250,8 +252,14 @@ void bmi270_sensor_arm_motion_wake(void)
 	sensor_attr_set(bmi270_dev, SENSOR_CHAN_ACCEL_XYZ,
 			SENSOR_ATTR_SAMPLING_FREQUENCY, &odr);
 
-	struct sensor_value thr = { .val1 = 0, .val2 = 100000 }; /* 0.1g */
-	struct sensor_value dur = { .val1 = 50, .val2 = 0 };     /* 50 ms */
+	/* 0.1g/50ms (tap-level) was too sensitive in practice - easily
+	 * satisfied continuously by ambient desk vibration, meaning the
+	 * any-motion condition never actually clears and the wake pin
+	 * stays asserted indefinitely (blocks System OFF entry forever,
+	 * see main.c's wake-pin level-check safety net). 0.4g/150ms
+	 * requires sustained, real motion instead of a brief ambient blip. */
+	struct sensor_value thr = { .val1 = 0, .val2 = 400000 }; /* 0.4g */
+	struct sensor_value dur = { .val1 = 150, .val2 = 0 };    /* 150 ms */
 
 	sensor_attr_set(bmi270_dev, SENSOR_CHAN_ACCEL_XYZ, SENSOR_ATTR_SLOPE_TH, &thr);
 	sensor_attr_set(bmi270_dev, SENSOR_CHAN_ACCEL_XYZ, SENSOR_ATTR_SLOPE_DUR, &dur);
@@ -266,14 +274,9 @@ void bmi270_sensor_arm_motion_wake(void)
 	if (rc) {
 		LOG_ERR("BMI270 motion trigger set failed (%d)", rc);
 	} else {
-		LOG_INF("BMI270 motion trigger armed (0.1g/50ms) - move the board to test");
+		LOG_INF("BMI270 motion trigger armed (0.4g/150ms) - move the board to test");
 	}
 
-	LOG_INF("BMI270 diagnostic - after arm_motion_wake():");
-	bmi270_debug_dump_power(bmi270_dev);
-
-	/* Release pull-ups again - must happen after the dump above, since
-	 * the dump itself needs I2C. */
 	pm_device_runtime_put(i2c_vdd_dev);
 }
 #else

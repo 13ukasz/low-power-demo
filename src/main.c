@@ -17,7 +17,7 @@
 
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
-/* ── System OFF (Phase 5 item 10) ────────────────────────────────────
+/* ── System OFF + advertising window (Phase 5 items 10 & 12) ─────────
  * nRF52 System OFF is not a resumable sleep state - RAM and all
  * peripherals except the always-on GPIO/SENSE logic lose power. Waking
  * via GPIO is a full hardware RESET, not an ISR that runs while asleep;
@@ -27,27 +27,38 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
  * equivalent is checking the reset-cause register at the top of the
  * next boot, which is what wake_cause_log() below does.
  *
- * Two independent timers gate entry:
- *  - Boot grace (BOOT_GRACE_S): a GUARD, not a trigger. System OFF can't
- *    fire until this elapses on every boot, so there's always a window
- *    to reflash/interrupt before the board can go dark - see
- *    docs/low_power_optimization_plan.md Phase 5 "boot safety grace
- *    period". Confirmed working via an earlier unconditional bring-up
- *    test (see changelog); this is the same window repurposed as a
- *    guard for the real trigger below instead of a forced sleep.
- *  - Idle timeout (IDLE_TIMEOUT_S): the real trigger. Rearmed on every
- *    BLE connect/disconnect. Only fires if still disconnected when it
- *    expires.
+ * Unified model (replaces the earlier separate "30s fast/slow adv duty
+ * cycle" + "60s idle timeout" mechanisms): advertising starts at boot
+ * and after every disconnect, always at the slow interval (see
+ * adv_param below), with a single ADV_WINDOW_S timer running alongside
+ * it. Connect within the window -> timer cancelled, stay awake as long
+ * as connected. No connect within the window -> System OFF. Motion
+ * (BMI270 INT1) wakes it again via a full reset, which starts a fresh
+ * advertising window - this is "motion-gated advertising" (item 12),
+ * implemented as sleep-between-windows rather than stay-awake-and-
+ * toggle-the-radio, since the chip can be fully powered down between
+ * events instead of just idling.
  *
- * Sleep eligibility = disconnected AND not capturing. Capture can only
- * be started/stopped via BLE commands (ble_service.c ctrl_write()), and
+ * BOOT_GRACE_S is a GUARD, not a trigger - System OFF can't fire until
+ * this elapses at least once after boot, so there's always a window to
+ * reflash/interrupt before the board can go dark (see
+ * docs/low_power_optimization_plan.md Phase 5 "boot safety grace
+ * period"). ADV_WINDOW_S is deliberately longer than BOOT_GRACE_S, so
+ * the very first window's own timer can never fire before the grace
+ * period has already elapsed - the boot_grace_elapsed check in
+ * adv_sleep_work_handler() is defense-in-depth, not expected to
+ * actually block anything with these constants.
+ *
+ * Sleep eligibility = disconnected. Capture can only be started/stopped
+ * via BLE commands (ble_service.c ctrl_write()), and
  * ble_service_on_disconnected() already force-stops any running capture
- * on disconnect - so "disconnected" alone fully captures both
- * conditions by the time on_disconnected() runs below. If a non-BLE
- * capture trigger is ever added, this assumption needs revisiting.
+ * on disconnect - so "disconnected" alone fully implies "not capturing"
+ * too by the time on_disconnected() runs below. If a non-BLE capture
+ * trigger is ever added, this assumption needs revisiting.
  */
-#define BOOT_GRACE_S    10
-#define IDLE_TIMEOUT_S  60
+#define BOOT_GRACE_S       10
+#define ADV_WINDOW_S       15
+#define ADV_SLEEP_RETRY_S   3
 
 static bool boot_grace_elapsed;
 static bool ble_is_connected;
@@ -60,6 +71,12 @@ static bool ble_is_connected;
  * poweroff, nothing else needs its runtime interrupt config anymore. */
 static const struct gpio_dt_spec wake_pin =
 	GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), bmi_int1_gpios);
+
+/* Forward-declared: adv_sleep_work_handler() below reschedules itself
+ * (retry-after-motion-settles path), so the work item needs to exist
+ * before the handler body references it by name. */
+static void adv_sleep_work_handler(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(adv_sleep_work, adv_sleep_work_handler);
 
 static void wake_cause_log(void)
 {
@@ -75,17 +92,18 @@ static void wake_cause_log(void)
 	}
 }
 
-static void idle_sleep_work_handler(struct k_work *work)
+static void adv_sleep_work_handler(struct k_work *work)
 {
 	ARG_UNUSED(work);
 
 	if (ble_is_connected || sensor_manager_is_running()) {
-		LOG_INF("Idle timeout fired but no longer idle - skipping System OFF");
+		LOG_INF("Adv window elapsed but no longer idle - skipping System OFF");
 		return;
 	}
-
-	LOG_WRN("Idle %d s (disconnected, not capturing) - entering System OFF. "
-		"Move the board (BMI270 INT1 / P0.11) to wake it.", IDLE_TIMEOUT_S);
+	if (!boot_grace_elapsed) {
+		LOG_WRN("Adv window elapsed before boot safety guard - skipping System OFF this cycle");
+		return;
+	}
 
 	int rc = gpio_pin_configure_dt(&wake_pin, GPIO_INPUT);
 
@@ -94,11 +112,43 @@ static void idle_sleep_work_handler(struct k_work *work)
 		return;
 	}
 
+	/* Safety net against a sleep/wake/sleep/wake bounce: nRF52 System
+	 * OFF wake is level-triggered, not edge-triggered - if the wake
+	 * pin is already at its active level right now (an any-motion
+	 * condition is still actively asserted, e.g. the board was just
+	 * handled and hasn't settled), arming SENSE and powering off would
+	 * wake it right back up instantly, paying a full boot cost for
+	 * nothing. Defer a few seconds and re-check instead of committing. */
+	int level = gpio_pin_get_dt(&wake_pin);
+
+	if (level < 0) {
+		LOG_ERR("Wake pin read failed (%d) - aborting System OFF", level);
+		return;
+	}
+	if (level) {
+		LOG_INF("Wake pin still active - deferring System OFF %d s", ADV_SLEEP_RETRY_S);
+		k_work_reschedule(&adv_sleep_work, K_SECONDS(ADV_SLEEP_RETRY_S));
+		return;
+	}
+
+	LOG_WRN("No connection within %d s - entering System OFF. "
+		"Move the board (BMI270 INT1 / P0.11) to wake it.", ADV_WINDOW_S);
+
 	rc = gpio_pin_interrupt_configure_dt(&wake_pin, GPIO_INT_LEVEL_ACTIVE);
 	if (rc < 0) {
 		LOG_ERR("Wake pin interrupt configure failed (%d) - aborting System OFF", rc);
 		return;
 	}
+
+	/* Log BEFORE suspending the console, not after - a message queued
+	 * post-suspend has nowhere left to transmit. Logging is deferred
+	 * (processed by a separate thread), so also give it real time to
+	 * actually flush the bytes out over UART before the console goes
+	 * down or power gets cut - otherwise a queued-but-unflushed message
+	 * silently vanishes, making it impossible to tell from the log
+	 * alone whether execution ever reached this point. */
+	LOG_WRN("System OFF now.");
+	k_msleep(50);
 
 	const struct device *cons = DEVICE_DT_GET_OR_NULL(DT_CHOSEN(zephyr_console));
 
@@ -106,27 +156,8 @@ static void idle_sleep_work_handler(struct k_work *work)
 		(void)pm_device_action_run(cons, PM_DEVICE_ACTION_SUSPEND);
 	}
 
-	LOG_WRN("System OFF now.");
-
 	sys_poweroff();
 	/* unreachable */
-}
-
-static K_WORK_DELAYABLE_DEFINE(idle_sleep_work, idle_sleep_work_handler);
-
-/* Re-evaluate whether the idle-sleep timer should be running. Called on
- * every connect/disconnect. No-op until the boot grace guard elapses. */
-static void idle_sleep_rearm(void)
-{
-	if (!boot_grace_elapsed) {
-		return;
-	}
-
-	if (ble_is_connected || sensor_manager_is_running()) {
-		k_work_cancel_delayable(&idle_sleep_work);
-	} else {
-		k_work_reschedule(&idle_sleep_work, K_SECONDS(IDLE_TIMEOUT_S));
-	}
 }
 
 static void boot_grace_work_handler(struct k_work *work)
@@ -135,7 +166,6 @@ static void boot_grace_work_handler(struct k_work *work)
 
 	boot_grace_elapsed = true;
 	LOG_INF("Boot safety window elapsed (%d s) - System OFF now armable", BOOT_GRACE_S);
-	idle_sleep_rearm();
 }
 
 static K_WORK_DELAYABLE_DEFINE(boot_grace_work, boot_grace_work_handler);
@@ -156,55 +186,30 @@ static const struct bt_data sd[] = {
 		CONFIG_BT_DEVICE_NAME, sizeof(CONFIG_BT_DEVICE_NAME) - 1),
 };
 
-/* ── Advertising duty cycle ───────────────────────────────────────
- * Start fast (quick discovery right after boot/disconnect - someone
- * is likely trying to pair). If nobody connects within the window,
- * drop to the slow interval so the radio wakes far less often while
- * sitting unconnected for a long stretch.
+/* Single advertising profile at the slow interval (1-1.2s) - real-world
+ * testing showed no perceptible connectability difference vs the old
+ * fast interval, and slow costs less current for the window's duration.
+ * Different tradeoff than the old indefinite slow-advertising case
+ * though: this is now a hard ADV_WINDOW_S cutoff, not indefinite - a
+ * scanning phone that misses the window needs another physical nudge
+ * (motion wake) to get another chance, rather than eventually catching
+ * a sparser but never-ending advertisement.
  */
-#define ADV_FAST_WINDOW K_SECONDS(30)
-
-static const struct bt_le_adv_param adv_param_fast =
-	BT_LE_ADV_PARAM_INIT(BT_LE_ADV_OPT_CONNECTABLE,
-			     BT_GAP_ADV_FAST_INT_MIN_2,
-			     BT_GAP_ADV_FAST_INT_MAX_2, NULL);
-
-static const struct bt_le_adv_param adv_param_slow =
+static const struct bt_le_adv_param adv_param =
 	BT_LE_ADV_PARAM_INIT(BT_LE_ADV_OPT_CONNECTABLE,
 			     BT_GAP_ADV_SLOW_INT_MIN,
 			     BT_GAP_ADV_SLOW_INT_MAX, NULL);
 
-static void adv_slow_work_handler(struct k_work *work)
+static void adv_start(void)
 {
-	ARG_UNUSED(work);
+	int rc = bt_le_adv_start(&adv_param, ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd));
 
-	int rc = bt_le_adv_stop();
-
-	if (rc && rc != -EALREADY) {
-		LOG_ERR("Adv stop before slow-switch failed (%d)", rc);
+	if (rc) {
+		LOG_ERR("Adv start failed (%d)", rc);
 		return;
 	}
 
-	rc = bt_le_adv_start(&adv_param_slow, ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd));
-	if (rc) {
-		LOG_ERR("Slow adv start failed (%d)", rc);
-	} else {
-		LOG_INF("Advertising dropped to slow duty cycle");
-	}
-}
-
-static K_WORK_DELAYABLE_DEFINE(adv_slow_work, adv_slow_work_handler);
-
-static void adv_start_fast(void)
-{
-	int rc = bt_le_adv_start(&adv_param_fast, ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd));
-
-	if (rc) {
-		LOG_ERR("Fast adv start failed (%d)", rc);
-		return;
-	}
-
-	k_work_reschedule(&adv_slow_work, ADV_FAST_WINDOW);
+	k_work_reschedule(&adv_sleep_work, K_SECONDS(ADV_WINDOW_S));
 }
 
 /* ── BLE connection callbacks ────────────────────────────────── */
@@ -218,12 +223,11 @@ static void on_connected(struct bt_conn *conn, uint8_t err)
 	LOG_INF("Connected");
 
 	/* Connection formed - advertising already stopped by the stack.
-	 * Cancel a pending fast→slow switch so it doesn't fire later and
-	 * try to restart advertising while we're connected. */
-	k_work_cancel_delayable(&adv_slow_work);
+	 * Cancel the pending sleep-window timer so it doesn't fire and
+	 * try to enter System OFF while we're connected. */
+	k_work_cancel_delayable(&adv_sleep_work);
 
 	ble_is_connected = true;
-	idle_sleep_rearm();
 
 	ble_service_on_connected(conn);
 }
@@ -233,13 +237,12 @@ static void on_disconnected(struct bt_conn *conn, uint8_t reason)
 	LOG_INF("Disconnected (reason 0x%02X)", reason);
 	ble_service_on_disconnected();
 
-	/* Fresh discovery window on every disconnect. */
-	adv_start_fast();
-
 	/* ble_service_on_disconnected() above already force-stopped any
-	 * running capture, so sensor_manager_is_running() is accurate here. */
+	 * running capture, so sensor_manager_is_running() is accurate. */
 	ble_is_connected = false;
-	idle_sleep_rearm();
+
+	/* Fresh advertising window on every disconnect. */
+	adv_start();
 }
 
 BT_CONN_CB_DEFINE(conn_callbacks) = {
@@ -277,17 +280,12 @@ int main(void)
 
 	ble_service_init();
 
-	adv_start_fast();
+	adv_start();
 
 	LOG_INF("Advertising as '%s'", CONFIG_BT_DEVICE_NAME);
 
-	/* TEMPORARILY DISABLED for power-consumption isolation testing -
-	 * suspect bmi270_sensor_arm_motion_wake()'s permanent domain claim
-	 * (never released, see sensor_manager.c) is the real cause of
-	 * elevated idle current, not System OFF itself. Re-enable by
-	 * uncommenting once that's confirmed/ruled out. */
-	// LOG_INF("Boot safety window: %d s before System OFF is armable", BOOT_GRACE_S);
-	// k_work_schedule(&boot_grace_work, K_SECONDS(BOOT_GRACE_S));
+	LOG_INF("Boot safety window: %d s before System OFF is armable", BOOT_GRACE_S);
+	k_work_schedule(&boot_grace_work, K_SECONDS(BOOT_GRACE_S));
 
 	/* Main thread has nothing left to do — all work happens in
 	 * sensor/BLE threads. Sleep forever instead of a periodic 30s
