@@ -6,6 +6,7 @@
 #include <zephyr/devicetree.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/hwinfo.h>
+#include <zephyr/drivers/regulator.h>
 #include <zephyr/pm/device.h>
 #include <zephyr/sys/poweroff.h>
 #include <zephyr/logging/log.h>
@@ -71,6 +72,69 @@ static bool ble_is_connected;
  * poweroff, nothing else needs its runtime interrupt config anymore. */
 static const struct gpio_dt_spec wake_pin =
 	GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), bmi_int1_gpios);
+
+/* VDD_FLASH_EN (P0.7) - regulator-boot-on, driven high at boot and never
+ * disabled anywhere in the app. GPIO output state persists through System
+ * OFF (always-on domain, no reset until wake) - same mechanism that made
+ * i2c_vdd's P0.5 hold cost current across sleep (see bmi270.c history).
+ * Left alone, the QSPI NOR flash chip stays powered for the entire System
+ * OFF window for nothing. Disabled explicitly below, right before
+ * poweroff; regulator-boot-on re-drives it high automatically on the next
+ * boot's device init, so no re-enable call is needed on the wake path. */
+static const struct device *flash_vdd_dev = DEVICE_DT_GET(DT_NODELABEL(flash_vdd));
+
+/* Unused-pin Hi-Z (GPIO_DISCONNECTED - input buffer fully off, not just a
+ * floating input with no pull, which can itself leak). Pin list is every
+ * gpio0/gpio1 line left blank in lpd52840_nrf52840.dts gpio-line-names,
+ * plus NFC1/NFC2 (P0.9/P0.10) - confirmed no antenna populated on this
+ * board rev (needs CONFIG_NFCT_PINS_AS_GPIOS=y in prj.conf, or these two
+ * stay claimed by the NFCT peripheral at the UICR level and this call
+ * silently no-ops on them).
+ *
+ * Also includes BAT_INT (P1.9, MAX17048 ALERT) - named/reserved but never
+ * actually configured by any driver in this app (no MAX17048 driver exists
+ * yet, see the board dts comment on bat-int-gpios) - left floating during
+ * System OFF otherwise. Not a functional loss: nothing reads it today, so
+ * Hi-Z'ing it doesn't disable anything that currently works. Revisit if a
+ * MAX17048 ALERT driver/handler is ever added - that would need this pin
+ * left alone (or actively pulled) instead.
+ *
+ * Deliberately excluded: every pin actually driven/read by a live driver -
+ * XL1/XL2 (crystal), VDD_I2C_EN, VDD_FLASH_EN, I2C1_SDA/SCL, BMI_INT1/2
+ * (both configured by the BMI270 driver's irq-gpios, even though only
+ * INT1 is wired to a trigger - INT2 is still driver-owned, not "unused"),
+ * UART_TX/RX, QSPI* - and RESET, SWD, SWO, which must never be
+ * reconfigured from this path (RESET already isn't a plain GPIO -
+ * gpio-as-nreset in &uicr - SWD/SWO aren't in the gpio-line-names list at
+ * all, they're outside gpio0/gpio1's reserved-range bookkeeping entirely).
+ */
+static const struct device *gpio0_dev = DEVICE_DT_GET(DT_NODELABEL(gpio0));
+static const struct device *gpio1_dev = DEVICE_DT_GET(DT_NODELABEL(gpio1));
+
+static const uint8_t unused_pins_gpio0[] = {
+	2, 3, 4, 6, 9, 10, 15, 16, 24, 25, 26, 27, 28, 29, 30, 31,
+};
+static const uint8_t unused_pins_gpio1[] = {
+	1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15,
+};
+
+static void configure_unused_pins_hiz(void)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(unused_pins_gpio0); i++) {
+		int rc = gpio_pin_configure(gpio0_dev, unused_pins_gpio0[i], GPIO_DISCONNECTED);
+
+		if (rc < 0) {
+			LOG_ERR("gpio0.%u Hi-Z failed (%d)", unused_pins_gpio0[i], rc);
+		}
+	}
+	for (size_t i = 0; i < ARRAY_SIZE(unused_pins_gpio1); i++) {
+		int rc = gpio_pin_configure(gpio1_dev, unused_pins_gpio1[i], GPIO_DISCONNECTED);
+
+		if (rc < 0) {
+			LOG_ERR("gpio1.%u Hi-Z failed (%d)", unused_pins_gpio1[i], rc);
+		}
+	}
+}
 
 /* Forward-declared: adv_sleep_work_handler() below reschedules itself
  * (retry-after-motion-settles path), so the work item needs to exist
@@ -155,6 +219,13 @@ static void adv_sleep_work_handler(struct k_work *work)
 	if (cons && device_is_ready(cons)) {
 		(void)pm_device_action_run(cons, PM_DEVICE_ACTION_SUSPEND);
 	}
+
+	rc = regulator_disable(flash_vdd_dev);
+	if (rc < 0) {
+		LOG_ERR("flash_vdd disable failed (%d) - continuing to poweroff anyway", rc);
+	}
+
+	configure_unused_pins_hiz();
 
 	sys_poweroff();
 	/* unreachable */
@@ -256,6 +327,15 @@ int main(void)
 {
 	LOG_INF("=== Low-Power Demo ===");
 	wake_cause_log();
+
+	/* Every boot is either cold-start or a System-OFF wake (both are a
+	 * full reset - see the comment block above). GPIO PIN_CNF is in the
+	 * always-on domain and isn't touched by a wake-reset, so whatever
+	 * this call did before poweroff would already still hold - this
+	 * boot-time call exists so the same Hi-Z state is also established
+	 * on a genuine cold boot / pin reset, where PIN_CNF is at its POR
+	 * default instead. */
+	configure_unused_pins_hiz();
 
 	int rc = data_store_init();
 	if (rc) {

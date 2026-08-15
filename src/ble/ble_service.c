@@ -467,6 +467,11 @@ void ble_service_on_connected(struct bt_conn *conn)
 	 * battery_gauge_read() needs the MAX17048 powered. */
 	pm_device_runtime_get(i2c_vdd_dev);
 
+	/* Chip is powered continuously (not gated by i2c_vdd) but sits in
+	 * CONFIG.SLEEP the rest of the time - wake it before the read
+	 * below can get a fresh conversion. */
+	battery_gauge_wake();
+
 	/* Default to the slow profile - fast params are only requested for
 	 * the duration of an actual bulk transfer (see ctrl_write()).
 	 * iOS Central initiates MTU exchange automatically — no action needed here. */
@@ -499,6 +504,11 @@ void ble_service_on_disconnected(void)
 
 	/* Release the vote taken in ble_service_on_connected(). */
 	pm_device_runtime_put(i2c_vdd_dev);
+
+	/* Back to sleep until the next connection reads it again - covers
+	 * both the advertising window and System OFF, chip is powered the
+	 * whole time either way. */
+	battery_gauge_sleep();
 
 	LOG_INF("BLE disconnected");
 }
