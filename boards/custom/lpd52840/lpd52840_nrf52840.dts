@@ -65,7 +65,13 @@
 		compatible = "regulator-fixed";
 		regulator-name = "VDD_FLASH_EN";
 		enable-gpios = <&gpio0 7 GPIO_ACTIVE_HIGH>;
-		regulator-boot-on;
+		/* regulator-boot-on REMOVED - power budget test (2026-08-24).
+		 * Rail now never comes up at all, on any boot, not just stays
+		 * off through System OFF - QSPI NOR flash (NVS + ENV ring) is
+		 * permanently unpowered. main.c's regulator_disable() before
+		 * poweroff is now redundant (rail was never enabled to begin
+		 * with) but left in place, harmless. Revert: restore
+		 * `regulator-boot-on;`. */
 		startup-delay-us = <10000>;
 		/*
 		 * nrf_qspi_nor driver's own init priority (41, see

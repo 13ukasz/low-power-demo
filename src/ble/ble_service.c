@@ -502,13 +502,21 @@ void ble_service_on_disconnected(void)
 	}
 	board_state = BOARD_IDLE;
 
-	/* Release the vote taken in ble_service_on_connected(). */
-	pm_device_runtime_put(i2c_vdd_dev);
-
 	/* Back to sleep until the next connection reads it again - covers
 	 * both the advertising window and System OFF, chip is powered the
-	 * whole time either way. */
+	 * whole time either way. Must happen BEFORE the domain put() below,
+	 * not after - sensor_manager_stop() above already dropped IMU/ENV's
+	 * own domain claims, so this function's own get() (on_connected())
+	 * is very likely the last one standing. Releasing it first would cut
+	 * the I2C pull-ups out from under this write, same failure mode the
+	 * i2c_vdd_dev comment on battery_gauge_init() already warns about -
+	 * set_sleep() would silently NACK (-5) and the gauge would be left
+	 * actively converting (never asleep) for the entire disconnected/
+	 * System-OFF window instead. */
 	battery_gauge_sleep();
+
+	/* Release the vote taken in ble_service_on_connected(). */
+	pm_device_runtime_put(i2c_vdd_dev);
 
 	LOG_INF("BLE disconnected");
 }

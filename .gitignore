@@ -56,3 +56,5 @@ dkms.conf
 
 # build directory
 build/
+
+.cache/

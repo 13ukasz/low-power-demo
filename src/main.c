@@ -73,14 +73,22 @@ static bool ble_is_connected;
 static const struct gpio_dt_spec wake_pin =
 	GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), bmi_int1_gpios);
 
-/* VDD_FLASH_EN (P0.7) - regulator-boot-on, driven high at boot and never
- * disabled anywhere in the app. GPIO output state persists through System
- * OFF (always-on domain, no reset until wake) - same mechanism that made
+/* VDD_FLASH_EN (P0.7). GPIO output state persists through System OFF
+ * (always-on domain, no reset until wake) - same mechanism that made
  * i2c_vdd's P0.5 hold cost current across sleep (see bmi270.c history).
  * Left alone, the QSPI NOR flash chip stays powered for the entire System
  * OFF window for nothing. Disabled explicitly below, right before
- * poweroff; regulator-boot-on re-drives it high automatically on the next
- * boot's device init, so no re-enable call is needed on the wake path. */
+ * poweroff.
+ *
+ * TEMPORARY - power budget test (2026-08-24): `regulator-boot-on` was
+ * removed from flash_vdd in the board dts, so this rail now never comes
+ * up on ANY boot, not just stays off through System OFF - permanently
+ * disabled, same "temporarily forever" pattern as bmi270's motion-wake
+ * in this test (see docs/test_teardown_max_sleep.md). The
+ * regulator_disable() call below is now redundant (nothing to disable)
+ * but left in place, harmless. QSPI flash (NVS + ENV ring) will not
+ * work at all while this is in. Revert by restoring `regulator-boot-on;`
+ * in the board dts. */
 static const struct device *flash_vdd_dev = DEVICE_DT_GET(DT_NODELABEL(flash_vdd));
 
 /* Unused-pin Hi-Z (GPIO_DISCONNECTED - input buffer fully off, not just a
@@ -103,16 +111,24 @@ static const struct device *flash_vdd_dev = DEVICE_DT_GET(DT_NODELABEL(flash_vdd
  * XL1/XL2 (crystal), VDD_I2C_EN, VDD_FLASH_EN, I2C1_SDA/SCL, BMI_INT1/2
  * (both configured by the BMI270 driver's irq-gpios, even though only
  * INT1 is wired to a trigger - INT2 is still driver-owned, not "unused"),
- * UART_TX/RX, QSPI* - and RESET, SWD, SWO, which must never be
- * reconfigured from this path (RESET already isn't a plain GPIO -
- * gpio-as-nreset in &uicr - SWD/SWO aren't in the gpio-line-names list at
- * all, they're outside gpio0/gpio1's reserved-range bookkeeping entirely).
+ * QSPI* - and RESET, SWD, SWO, which must never be reconfigured from this
+ * path (RESET already isn't a plain GPIO - gpio-as-nreset in &uicr -
+ * SWD/SWO aren't in the gpio-line-names list at all, they're outside
+ * gpio0/gpio1's reserved-range bookkeeping entirely).
+ *
+ * UART_TX/RX (P0.13/14) moved INTO this list (power budget test,
+ * 2026-08-24) - CONFIG_SERIAL=n now (see prj.conf), so nothing owns these
+ * pins anymore; no driver will ever call pinctrl_apply_state() on them
+ * again to fight this. Was previously the last real pin-level gap: still
+ * "reserved" via gpio-reserved-ranges in the board dts (so the range
+ * exists for anyone re-adding UART later), but that's a devicetree
+ * bookkeeping construct only - doesn't stop gpio_pin_configure() below.
  */
 static const struct device *gpio0_dev = DEVICE_DT_GET(DT_NODELABEL(gpio0));
 static const struct device *gpio1_dev = DEVICE_DT_GET(DT_NODELABEL(gpio1));
 
 static const uint8_t unused_pins_gpio0[] = {
-	2, 3, 4, 6, 9, 10, 15, 16, 24, 25, 26, 27, 28, 29, 30, 31,
+	2, 3, 4, 6, 9, 10, 13, 14, 15, 16, 24, 25, 26, 27, 28, 29, 30, 31,
 };
 static const uint8_t unused_pins_gpio1[] = {
 	1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15,
@@ -204,21 +220,15 @@ static void adv_sleep_work_handler(struct k_work *work)
 		return;
 	}
 
-	/* Log BEFORE suspending the console, not after - a message queued
-	 * post-suspend has nowhere left to transmit. Logging is deferred
-	 * (processed by a separate thread), so also give it real time to
-	 * actually flush the bytes out over UART before the console goes
-	 * down or power gets cut - otherwise a queued-but-unflushed message
-	 * silently vanishes, making it impossible to tell from the log
-	 * alone whether execution ever reached this point. */
 	LOG_WRN("System OFF now.");
-	k_msleep(50);
 
-	const struct device *cons = DEVICE_DT_GET_OR_NULL(DT_CHOSEN(zephyr_console));
-
-	if (cons && device_is_ready(cons)) {
-		(void)pm_device_action_run(cons, PM_DEVICE_ACTION_SUSPEND);
-	}
+	/* Console-suspend step removed (power budget test, 2026-08-24) -
+	 * CONFIG_SERIAL=n now (see prj.conf), there's no UART device left to
+	 * suspend; DEVICE_DT_GET_OR_NULL(DT_CHOSEN(zephyr_console)) doesn't
+	 * even link once the driver's gone (undefined reference to the
+	 * device ordinal). LOG_WRN above is a no-op too with CONFIG_LOG=n,
+	 * kept only so this still prints something if logging is ever
+	 * re-enabled for a debug build. */
 
 	rc = regulator_disable(flash_vdd_dev);
 	if (rc < 0) {
