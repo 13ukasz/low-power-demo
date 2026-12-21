@@ -31,7 +31,15 @@ RTT specifically also needs a J-Link physically attached to work at all, and J-L
 
 ---
 
-## 2. BMI270 motion-wake permanently disarmed — `src/sensors/bmi270.c`
+## 2. BMI270 motion-wake permanently disarmed — REVERTED (2026-08-24)
+
+Motion-wake capability restored — the early `return;` below was deleted, `bmi270_sensor_arm_motion_wake()` is back to arming normally. Board wakes from System OFF on movement again. Kept as a record of what the test looked like; no longer reflects current working-tree state.
+
+**Still off, unrelated to wake**: flash rail (change #3, dts `regulator-boot-on` removed) and logging/UART (change #1, `prj.conf`) are untouched by this revert — neither affects the motion-wake path. Flash means NVS/ENV storage still won't work; say if you want that back too.
+
+---
+
+### Original test change (for reference, no longer active)
 
 ```diff
  void bmi270_sensor_arm_motion_wake(void)

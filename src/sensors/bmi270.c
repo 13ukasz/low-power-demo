@@ -237,15 +237,6 @@ static void motion_trigger_handler(const struct device *dev,
  */
 void bmi270_sensor_arm_motion_wake(void)
 {
-	/* TEMPORARY - power budget test (2026-08-24): skip arming entirely,
-	 * so BMI270 stays PM-suspended (ACC_EN=0/GYR_EN=0, its default
-	 * post-init/post-suspend state) through System OFF instead of
-	 * running the any-motion engine at 25Hz continuously. Board will
-	 * NOT wake on motion while this is in - only for measuring how much
-	 * System OFF current the continuous accel sampling actually costs.
-	 * Revert by deleting this early return. */
-	return;
-
 	if (!bmi270_dev) {
 		return;
 	}
