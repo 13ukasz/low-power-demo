@@ -229,7 +229,7 @@ static void motion_trigger_handler(const struct device *dev,
  * is the confirmed-working combination.
  *
  * Must be called AFTER sensor_manager_init() has enabled runtime PM on
- * the i2c_vdd domain - see git history / changelog for why calling it
+ * the i2c_vdd domain - see git history for why calling it
  * earlier silently breaks the domain claim. Also called again by
  * sensor_manager_stop() after a real capture session ends, since that
  * path's own SUSPEND clears ACC_EN and would otherwise leave motion-wake

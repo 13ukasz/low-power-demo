@@ -24,9 +24,7 @@
  * NOTE: reintroduced after a revert - this exact wiring previously
  * caused idle current to regress hard (9mA -> 16mA -> 26mA across
  * two blind fix attempts). Reintroduced this time with a register-
- * level diagnostic dump (see bmi270.c) instead of guessing again -
- * see docs/low_power_optimization_changelog.md Phase 5 for the
- * full history.
+ * level diagnostic dump (see bmi270.c) instead of guessing again.
  */
 
 / {
