@@ -105,19 +105,22 @@ static const struct device *flash_vdd_dev = DEVICE_DT_GET(DT_NODELABEL(flash_vdd
  * SWD/SWO aren't in the gpio-line-names list at all, they're outside
  * gpio0/gpio1's reserved-range bookkeeping entirely).
  *
- * UART_TX/RX (P0.13/14) moved INTO this list (power budget test,
- * 2026-08-24) - CONFIG_SERIAL=n now (see prj.conf), so nothing owns these
- * pins anymore; no driver will ever call pinctrl_apply_state() on them
- * again to fight this. Was previously the last real pin-level gap: still
- * "reserved" via gpio-reserved-ranges in the board dts (so the range
- * exists for anyone re-adding UART later), but that's a devicetree
- * bookkeeping construct only - doesn't stop gpio_pin_configure() below.
+ * UART_TX/RX (P0.13/14) are owned by the uart0 driver in the debug build,
+ * so they're only added to the sweep when CONFIG_SERIAL=n (release.conf):
+ * then nothing owns them and no driver will ever call pinctrl_apply_state()
+ * on them again to fight this. Still "reserved" via gpio-reserved-ranges
+ * in the board dts, but that's a devicetree bookkeeping construct only -
+ * doesn't stop gpio_pin_configure() below.
  */
 static const struct device *gpio0_dev = DEVICE_DT_GET(DT_NODELABEL(gpio0));
 static const struct device *gpio1_dev = DEVICE_DT_GET(DT_NODELABEL(gpio1));
 
 static const uint8_t unused_pins_gpio0[] = {
-	2, 3, 4, 6, 9, 10, 13, 14, 15, 16, 24, 25, 26, 27, 28, 29, 30, 31,
+	2, 3, 4, 6, 9, 10,
+#if !defined(CONFIG_SERIAL)
+	13, 14, /* UART_TX/RX - unowned without the UART driver */
+#endif
+	15, 16, 24, 25, 26, 27, 28, 29, 30, 31,
 };
 static const uint8_t unused_pins_gpio1[] = {
 	1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15,
@@ -209,15 +212,29 @@ static void adv_sleep_work_handler(struct k_work *work)
 		return;
 	}
 
+	/* Log BEFORE suspending the console, not after - a message queued
+	 * post-suspend has nowhere left to transmit. Logging is deferred
+	 * (processed by a separate thread), so also give it real time to
+	 * actually flush the bytes out over UART before the console goes
+	 * down or power gets cut - otherwise a queued-but-unflushed message
+	 * silently vanishes, making it impossible to tell from the log
+	 * alone whether execution ever reached this point. */
 	LOG_WRN("System OFF now.");
 
-	/* Console-suspend step removed (power budget test, 2026-08-24) -
-	 * CONFIG_SERIAL=n now (see prj.conf), there's no UART device left to
-	 * suspend; DEVICE_DT_GET_OR_NULL(DT_CHOSEN(zephyr_console)) doesn't
-	 * even link once the driver's gone (undefined reference to the
-	 * device ordinal). LOG_WRN above is a no-op too with CONFIG_LOG=n,
-	 * kept only so this still prints something if logging is ever
-	 * re-enabled for a debug build. */
+#if defined(CONFIG_SERIAL)
+	/* Debug build only. With CONFIG_SERIAL=n (release.conf) there's no
+	 * UART driver left to suspend, and DEVICE_DT_GET_OR_NULL() on the
+	 * console node wouldn't even link (undefined device ordinal). */
+	if (IS_ENABLED(CONFIG_LOG)) {
+		k_msleep(50);
+	}
+
+	const struct device *cons = DEVICE_DT_GET_OR_NULL(DT_CHOSEN(zephyr_console));
+
+	if (cons && device_is_ready(cons)) {
+		(void)pm_device_action_run(cons, PM_DEVICE_ACTION_SUSPEND);
+	}
+#endif
 
 	enum pm_device_state flash_state;
 
