@@ -1,16 +1,22 @@
-# Test teardown — max-sleep current floor (uncommitted, do not merge as-is)
+# Test teardown — max-sleep current floor
 
-Purpose: find the current floor by stripping remaining always-on-ish costs, for comparison against the ~7.5mA active-idle number in [low_power_optimization_changelog.md](low_power_optimization_changelog.md) (Phase 5 end). **Not a product config** — change #2 permanently kills the motion-wake source (board can't wake itself once asleep), change #3 permanently kills flash (NVS/ENV storage stops working).
+Record of a measurement session (2026-08-24): remaining always-on costs were stripped one at a time to find the System OFF current floor, starting from the ~7.5mA active-idle figure at the end of Phase 5 (see [low_power_optimization_plan.md](low_power_optimization_plan.md)).
 
-Result: **~100µA → ~27µA** measured current draw (changes #1 + #2 only, before #3 was added).
+Result: **~100µA → ~27µA** with changes #1 + #2, then **~23µA** after the MAX17048 fix below. BME280 was already at its floor. An MCU-level pass found one more real issue: UARTE0 left permanently enabled.
 
-Also checked BME280 and MAX17048 for the same "is it really fully asleep" question, added below. BME280 was already fine, no change. MAX17048 had a real ordering bug (not test-only, keep regardless) — see its section. After the MAX17048 fix, field-measured ~23µA average (down from ~27µA). Then did an MCU-level pass (GPIO pin config, DCDC/LFCLK, idle-reaching, and a real find: UARTE0 left permanently enabled) — see that section.
+Current state of each change:
 
-Status: #1/#2 uncommitted, working tree only, on branch `power-optimization` (mid-rebase). #3 added after the ~27µA measurement, not yet field-measured on its own. MAX17048 fix field-measured (~27µA → ~23µA). UARTE0 fix build-verified only, not yet field-measured. Revert instructions below (apply to #1/#2/#3 only — the MAX17048 and UARTE0 fixes are real fixes, not part of the revert).
+| Change | Status |
+|---|---|
+| #1 Logging/console off | Moved to `release.conf` (opt-in). `prj.conf` is the debug profile again. |
+| #2 BMI270 motion-wake disarmed | Reverted. Board wakes on motion. |
+| #3 Flash rail never powered | Reverted. `flash_vdd` is now a `power-domain-gpio`: rail on only during flash ops. |
+| MAX17048 sleep ordering | Real fix, kept. |
+| UARTE0 (`CONFIG_SERIAL=n`) | Real fix, kept in `release.conf`. |
 
 ---
 
-## 1. Logging/console fully killed — `prj.conf`
+## 1. Logging/console fully killed — now in `release.conf`
 
 ```diff
 -CONFIG_LOG=y
@@ -23,19 +29,15 @@ Status: #1/#2 uncommitted, working tree only, on branch `power-optimization` (mi
 +CONFIG_PRINTK=n
 ```
 
-Board defconfig turns on both `UART_CONSOLE` and `USE_SEGGER_RTT`, and Zephyr's logging subsystem defaults `LOG_BACKEND_UART`/`LOG_BACKEND_RTT` to `y` off the back of those — so every `LOG_INF` in the app was going out over both backends continuously. This is the same finding `release.conf` (Phase 4) already captures as an opt-in overlay; this change instead bakes it directly into `prj.conf` so a plain `west build` picks it up with no extra flag.
+Board defconfig turns on both `UART_CONSOLE` and `USE_SEGGER_RTT`, and Zephyr's logging subsystem defaults `LOG_BACKEND_UART`/`LOG_BACKEND_RTT` to `y` off the back of those — so every `LOG_INF` in the app was going out over both backends continuously. During the test this was baked directly into `prj.conf`. It now lives in `release.conf` (together with the UARTE0 fix below), so a plain `west build` is the debug build again and measurements use `-DEXTRA_CONF_FILE=release.conf`.
 
 RTT specifically also needs a J-Link physically attached to work at all, and J-Link attached skews current readings on its own (Phase 3 methodology note) — so this also removes that measurement confound.
-
-**Revert**: restore the four lines to their `y`/`3` values, drop `CONFIG_USE_SEGGER_RTT=n`.
 
 ---
 
 ## 2. BMI270 motion-wake permanently disarmed — REVERTED (2026-08-24)
 
-Motion-wake capability restored — the early `return;` below was deleted, `bmi270_sensor_arm_motion_wake()` is back to arming normally. Board wakes from System OFF on movement again. Kept as a record of what the test looked like; no longer reflects current working-tree state.
-
-**Still off, unrelated to wake**: flash rail (change #3, dts `regulator-boot-on` removed) and logging/UART (change #1, `prj.conf`) are untouched by this revert — neither affects the motion-wake path. Flash means NVS/ENV storage still won't work; say if you want that back too.
+The early `return;` below was deleted, `bmi270_sensor_arm_motion_wake()` arms normally again and the board wakes from System OFF on movement. Kept as a record of the test.
 
 ---
 
@@ -58,15 +60,17 @@ Motion-wake capability restored — the early `return;` below was deleted, `bmi2
  	}
 ```
 
-Every call site (`sensor_manager_init()`, and `sensor_manager_stop()` re-arming after a capture session — see changelog Phase 5) now no-ops immediately. BMI270 is left in its PM-suspended default (`ACC_EN=0`/`GYR_EN=0`) for the life of the process instead of running the any-motion engine at 25Hz. This isolates how much of the ~7.5mA active-idle figure was the continuous accel sampling, separate from the `i2c_vdd` pull-up hold the rest of Phase 5 already dealt with.
+Every call site (`sensor_manager_init()`, and `sensor_manager_stop()` re-arming after a capture session) now no-ops immediately. BMI270 is left in its PM-suspended default (`ACC_EN=0`/`GYR_EN=0`) for the life of the process instead of running the any-motion engine at 25Hz. This isolates how much of the ~7.5mA active-idle figure was the continuous accel sampling, separate from the `i2c_vdd` pull-up hold the rest of Phase 5 already dealt with.
 
 **Consequence**: no interrupt source left armed on INT1 → System OFF (`main.c`, item 10) has nothing to wake it once asleep. Fine for a current-draw snapshot; not usable as-is for anything that needs to come back.
 
-**Revert**: delete the early `return;` (and its comment block).
-
 ---
 
-## 3. Flash power domain permanently disabled — `boards/custom/lpd52840/lpd52840_nrf52840.dts` + `src/main.c`
+## 3. Flash power domain permanently disabled — REVERTED
+
+Caused a real bug: IMU capture came back as empty data over BLE, because `data_store.c` writes IMU samples to the unpowered QSPI flash. Replaced by a proper power domain: `flash_vdd` is a `power-domain-gpio` (same pattern as `i2c_vdd`), `w25q128jv` cascades its runtime get/put to it, and `data_store_init()` enables runtime PM on the domain. The rail is on only while a flash op is in flight and stays off through System OFF. Kept as a record of the test.
+
+### Original test change (for reference, no longer active)
 
 `main.c` already had a committed (pre-existing, not part of this test) `regulator_disable(flash_vdd_dev)` call right before `sys_poweroff()` — the rail was already being dropped for the duration of every System OFF window. That part was already in place before this test and is unrelated to it.
 
@@ -85,8 +89,6 @@ What this test adds: `regulator-boot-on;` removed from the `flash_vdd` node in t
 Without `regulator-boot-on` and with nothing in the app ever calling `regulator_enable(flash_vdd_dev)`, the rail now never comes up on **any** boot — not just stays off through the System OFF window like it already did. Permanently off, same "temporarily forever" pattern as change #2 above. `main.c`'s `regulator_disable()` call is now redundant (nothing left to disable) but harmless, left in place.
 
 **Consequence**: QSPI NOR flash (NVS + ENV data ring, `data_store.c`) will not work at all — every flash op will fail. Fine for a current-draw snapshot; not usable as-is for anything that needs to persist data.
-
-**Revert**: restore `regulator-boot-on;` in the dts node; the stale-comment rewrite in `main.c` above the `flash_vdd_dev` declaration can be reverted too (or left, it's just a comment).
 
 ---
 
@@ -121,11 +123,11 @@ Unlike BME280, this one wasn't already fine. `ble_service.c`, `ble_service_on_di
 
 MAX17048 has no lower-power state than `CONFIG.SLEEP=1` (halts ADC conversion, ~2-3µA typical vs ~23µA active per common reference implementations — no datasheet locally to confirm exact numbers, see existing bit-position caveat in `battery_gauge.c`). Fix is just reordering the two calls so the sleep write happens while the domain claim from `on_connected()` is still held, then release. `battery_gauge_init()`'s own get-before-write/put-after ordering was already correct — this bug was only in the disconnect path.
 
-**Not test-only** — this is a real fix, not a "temporarily forever" hack, and should be kept regardless of what happens to the other test-only changes in this doc. Build-verified only (`west build` clean, FLASH/RAM unchanged — pure reorder). Not yet field-measured.
+**Not test-only** — real fix, kept. Field-measured: ~27µA → ~23µA.
 
 ---
 
-## MCU-level pass — checked against a Nordic low-power checklist you supplied
+## MCU-level pass — checked against a Nordic low-power checklist
 
 Skipped the wake-source-optimization part (GPIOTE vs SENSE current, motion-wake is disabled entirely in this test build anyway — not relevant right now). Checked everything else against the actual code/registers/driver source, not just docs.
 
@@ -136,33 +138,16 @@ Skipped the wake-source-optimization part (GPIOTE vs SENSE current, motion-wake 
 - **LFCLK source** — `CONFIG_CLOCK_CONTROL_NRF_K32SRC_XTAL=y` (crystal, not the RC oscillator). Already correct; XL1/XL2 already excluded from the Hi-Z sweep as driver-owned.
 - **Brownout/POF** — not enabled anywhere, nothing to disable.
 - **CPU actually reaching idle** (the `sd_app_evt_wait()`/`power_manage()` equivalent) — `main()` calls `k_sleep(K_FOREVER)` with `CONFIG_PM=y`; grepped `src/` for `k_busy_wait`/spin loops, none found. Nothing holds the CPU out of its idle state.
-- **SWD/debugger current** — can't be fixed in firmware; SWD pins aren't even in `gpio-line-names` (outside GPIO port bookkeeping entirely). This is the methodology note already in the changelog (Phase 3) — physically detach J-Link for a real reading, every mA/µA number in this whole doc set assumes that's already done.
+- **SWD/debugger current** — can't be fixed in firmware; SWD pins aren't even in `gpio-line-names` (outside GPIO port bookkeeping entirely). Methodology: physically detach the J-Link for a real reading; every mA/µA number here assumes that.
 
 **Real find — UARTE0 peripheral left permanently enabled, RX armed, from boot:**
 
 `CONFIG_UART_CONSOLE=n` (already set) does **not** stop the UART peripheral itself. The legacy-shim driver init (`uart_nrfx_uarte.c:1826-1834`) unconditionally calls `nrf_uarte_enable()` + triggers `STARTRX` at boot, and `uart0` has no `zephyr,pm-device-runtime-auto` (unlike bmi270/bme280) — so it sits at `PM_DEVICE_STATE_ACTIVE` (clocked, RX-armed) for the entire process lifetime, regardless of `CONFIG_LOG=n`. Nothing in this build has called a UART API since logging got killed — pure dead weight, and plausibly one of the larger remaining contributors given it's a whole peripheral left running with nothing gating it (unlike every sensor rail, which is genuinely idle/suspended by this point).
 
-**Fix**: `prj.conf` — added `CONFIG_SERIAL=n`, drops the driver entirely instead of leaving it idle-but-enabled. `main.c` — the pre-poweroff console-suspend block (`DEVICE_DT_GET_OR_NULL(DT_CHOSEN(zephyr_console))` + `pm_device_action_run(..., SUSPEND)`) is now dead code with no driver behind it (doesn't even link — `undefined reference to __device_dts_ord_70` on first pristine rebuild), removed. `configure_unused_pins_hiz()` — P0.13/P0.14 (UART_TX/RX) moved from the "excluded, driver-owned" list into the actual Hi-Z sweep, since nothing owns them anymore.
+**Fix** (release profile only): `release.conf` sets `CONFIG_SERIAL=n`, dropping the driver entirely instead of leaving it idle-but-enabled. In `main.c` the pre-poweroff console-suspend block is compiled only with `CONFIG_SERIAL` (without the driver it doesn't even link — `undefined reference to __device_dts_ord_70`), and `configure_unused_pins_hiz()` adds P0.13/P0.14 (UART_TX/RX) to the Hi-Z sweep only when `CONFIG_SERIAL=n`, since nothing owns them then.
 
-Verified `west build -b lpd52840 . --pristine` clean. **FLASH 150108B → 148500B (-1608B), RAM 52378B → 52250B (-128B)** — confirms the UART driver genuinely dropped out of the build, not a no-op.
+Verified with a pristine build. **FLASH 150108B → 148500B (-1608B), RAM 52378B → 52250B (-128B)** — confirms the UART driver genuinely dropped out of the build, not a no-op.
 
 **Open, needs hardware/schematic confirmation, not firmware-checkable**: `CONFIG_BOARD_ENABLE_DCDC_HV=y` implies this board feeds VDDH (battery voltage) directly into the chip's HV buck — no `regulator-hv`/`REGOUT0` devicetree node exists in this Zephyr version to cross-check against, and there's no local schematic to confirm the wiring matches. Plausible/expected for a battery-powered design with a fuel gauge on board, but unverified from source alone — flagging rather than guessing.
 
-Not yet field-measured — this is the change most likely to move the needle further given the scale of what other components are already trimmed to.
-
----
-
-## Earlier verbal description vs. actual diff
-
-Flash power domain was originally described as part of this test but wasn't present in the working tree at first check — `regulator-boot-on` was still there. Change #3 above closes that gap.
-
----
-
-## How to revert all three
-
-```bash
-cd low-power-demo
-git checkout -- prj.conf src/sensors/bmi270.c
-```
-
-Change #3 (dts + main.c comment) isn't a `git checkout`-clean revert since `main.c` had pre-existing, unrelated content in that area — restore `regulator-boot-on;` in `boards/custom/lpd52840/lpd52840_nrf52840.dts` by hand instead.
+Not field-measured on its own.
