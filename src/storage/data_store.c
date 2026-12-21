@@ -3,6 +3,7 @@
 #include <zephyr/devicetree.h>
 #include <zephyr/drivers/flash.h>
 #include <zephyr/fs/nvs.h>
+#include <zephyr/pm/device_runtime.h>
 #include <zephyr/storage/flash_map.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/logging/log.h>
@@ -83,6 +84,14 @@ static struct nvs_fs nvs_store;
 static uint16_t     env_write_idx;   /* next slot to write (0-based mod ENV_NVS_MAX) */
 static uint16_t     env_count;       /* samples currently stored   */
 static K_MUTEX_DEFINE(env_mutex);
+
+/* flash_vdd power domain (see board dts) - w25q128jv cascades its own
+ * runtime get/put up to it; this one enable() call is the only place that
+ * needs the domain device itself. Same pattern as i2c_vdd in
+ * sensor_manager.c. */
+#if DT_NODE_HAS_STATUS(DT_NODELABEL(flash_vdd), okay)
+static const struct device *flash_vdd_dev = DEVICE_DT_GET(DT_NODELABEL(flash_vdd));
+#endif
 
 /* ── Init ────────────────────────────────────────────────────── */
 int data_store_init(void)
@@ -209,6 +218,14 @@ int data_store_init(void)
 				IMU_SECTOR_COUNT * IMU_SECTOR_SAMPLES);
 		}
 	}
+
+#if DT_NODE_HAS_STATUS(DT_NODELABEL(flash_vdd), okay)
+	/* Domain boots ACTIVE so the QSPI NOR driver could probe and the
+	 * metadata above could be read. Enabling runtime PM on it now, with
+	 * no flash op in flight, suspends it right away (cuts the rail);
+	 * from here on it's up only while the driver holds a claim. */
+	pm_device_runtime_enable(flash_vdd_dev);
+#endif
 
 	k_thread_create(&imu_writer_thread, imu_writer_stack, IMU_WRITER_STACK_SIZE,
 			imu_writer_fn, NULL, NULL, NULL,

@@ -6,7 +6,6 @@
 #include <zephyr/devicetree.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/hwinfo.h>
-#include <zephyr/drivers/regulator.h>
 #include <zephyr/pm/device.h>
 #include <zephyr/sys/poweroff.h>
 #include <zephyr/logging/log.h>
@@ -73,22 +72,12 @@ static bool ble_is_connected;
 static const struct gpio_dt_spec wake_pin =
 	GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), bmi_int1_gpios);
 
-/* VDD_FLASH_EN (P0.7). GPIO output state persists through System OFF
- * (always-on domain, no reset until wake) - same mechanism that made
- * i2c_vdd's P0.5 hold cost current across sleep (see bmi270.c history).
- * Left alone, the QSPI NOR flash chip stays powered for the entire System
- * OFF window for nothing. Disabled explicitly below, right before
- * poweroff.
- *
- * TEMPORARY - power budget test (2026-08-24): `regulator-boot-on` was
- * removed from flash_vdd in the board dts, so this rail now never comes
- * up on ANY boot, not just stays off through System OFF - permanently
- * disabled, same "temporarily forever" pattern as bmi270's motion-wake
- * in this test (see docs/test_teardown_max_sleep.md). The
- * regulator_disable() call below is now redundant (nothing to disable)
- * but left in place, harmless. QSPI flash (NVS + ENV ring) will not
- * work at all while this is in. Revert by restoring `regulator-boot-on;`
- * in the board dts. */
+/* VDD_FLASH_EN (P0.7) - flash_vdd power domain (see board dts), runtime
+ * managed from data_store_init(). With no flash op in flight it's already
+ * suspended (rail off, GPIO low) and that output level holds through
+ * System OFF (always-on domain, no reset until wake) - so nothing to do
+ * before poweroff except check it. On wake the domain boots ACTIVE again
+ * before the QSPI NOR driver probes. */
 static const struct device *flash_vdd_dev = DEVICE_DT_GET(DT_NODELABEL(flash_vdd));
 
 /* Unused-pin Hi-Z (GPIO_DISCONNECTED - input buffer fully off, not just a
@@ -230,9 +219,11 @@ static void adv_sleep_work_handler(struct k_work *work)
 	 * kept only so this still prints something if logging is ever
 	 * re-enabled for a debug build. */
 
-	rc = regulator_disable(flash_vdd_dev);
-	if (rc < 0) {
-		LOG_ERR("flash_vdd disable failed (%d) - continuing to poweroff anyway", rc);
+	enum pm_device_state flash_state;
+
+	if (pm_device_state_get(flash_vdd_dev, &flash_state) == 0 &&
+	    flash_state != PM_DEVICE_STATE_SUSPENDED) {
+		LOG_WRN("flash_vdd still on before System OFF (state %d)", flash_state);
 	}
 
 	configure_unused_pins_hiz();

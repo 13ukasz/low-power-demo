@@ -61,24 +61,29 @@
 		 */
 	};
 
-	flash_vdd: regulator-flash-vdd {
-		compatible = "regulator-fixed";
-		regulator-name = "VDD_FLASH_EN";
+	flash_vdd: power-domain-flash-vdd {
+		compatible = "power-domain-gpio";
 		enable-gpios = <&gpio0 7 GPIO_ACTIVE_HIGH>;
-		/* regulator-boot-on REMOVED - power budget test (2026-08-24).
-		 * Rail now never comes up at all, on any boot, not just stays
-		 * off through System OFF - QSPI NOR flash (NVS + ENV ring) is
-		 * permanently unpowered. main.c's regulator_disable() before
-		 * poweroff is now redundant (rail was never enabled to begin
-		 * with) but left in place, harmless. Revert: restore
-		 * `regulator-boot-on;`. */
 		startup-delay-us = <10000>;
+		/* Runtime resume honors only off-on-delay-us, not
+		 * startup-delay-us (boot init only) - same as i2c_vdd. */
+		off-on-delay-us = <10000>;
 		/*
-		 * nrf_qspi_nor driver's own init priority (41, see
-		 * Kconfig.nordic_qspi_nor) runs BEFORE regulator-fixed's (75) -
-		 * boot-on alone is not enough here, unlike i2c_vdd. The
-		 * consuming app must raise CONFIG_NORDIC_QSPI_NOR_INIT_PRIORITY
-		 * above 75 in its own prj.conf so ordering is correct.
+		 * PM_DEVICE power domain, same pattern as i2c_vdd: w25q128jv
+		 * below declares power-domain = <&flash_vdd> +
+		 * zephyr,pm-device-runtime-auto, and the QSPI NOR driver
+		 * already wraps every flash read/write/erase in
+		 * pm_device_runtime_get/put(), which cascades up to this
+		 * domain. The rail is on only while a flash op is in flight.
+		 *
+		 * Domain boots ACTIVE (no zephyr,pm-device-runtime-auto on this
+		 * node) - the QSPI NOR driver needs the rail up at init to read
+		 * the JEDEC ID. Its init priority must be above this domain's
+		 * (75, POWER_DOMAIN_GPIO_INIT_PRIORITY): the app raises
+		 * CONFIG_NORDIC_QSPI_NOR_INIT_PRIORITY to 80 in prj.conf.
+		 * data_store_init() then calls pm_device_runtime_enable() on
+		 * this domain, which cuts the rail until the next flash op.
+		 * The GPIO stays low through System OFF.
 		 */
 	};
 
@@ -185,6 +190,9 @@
 		has-dpd;
 		t-enter-dpd = <3000>;
 		t-exit-dpd = <3000>;
+		/* Cascades the driver's own runtime get/put up to flash_vdd. */
+		power-domain = <&flash_vdd>;
+		zephyr,pm-device-runtime-auto;
 	};
 };
 
